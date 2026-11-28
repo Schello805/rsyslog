@@ -109,7 +109,7 @@ class OperationalTests(unittest.TestCase):
         self.assertEqual(database.get_all_settings()['max_database_mb'],0)
         database.save_all_settings({'max_database_mb':16})
         message = 'x' * (2*1024*1024)
-        for n in range(5): database.insert_log('host','app','INFO',message+str(n))
+        for n in range(9): database.insert_log('host','app','INFO',message+str(n))
         self.assertTrue(storage_policy.status()['warning'])
         before = ingestion_counters.snapshot()['storage']
         self.assertIsNone(database.insert_log('host','app','INFO','new',apply_ingestion_rules=True))
@@ -174,6 +174,97 @@ class OperationalTests(unittest.TestCase):
         self.assertEqual(ingestion_counters.snapshot()['storage'],before+1)
         self.assertEqual(database.get_stats()['total'],0)
         self.assertEqual(conn.execute('SELECT COUNT(*) FROM incidents').fetchone()[0],0)
+
+    def test_raw_deduplication_date_range_histogram_and_masked_settings(self):
+        import asyncio, httpx, main
+        conn = database.get_db_connection()
+        # 1. Identical raw/message stores NULL in raw column to save space, while API returns message
+        inserted = database.insert_log('192.0.2.10', 'nginx', 'ERROR', 'upstream timed out', raw='upstream timed out')
+        self.assertEqual(inserted['raw'], 'upstream timed out')
+        raw_col = conn.execute('SELECT raw FROM logs WHERE id=?', (inserted['id'],)).fetchone()[0]
+        self.assertIsNone(raw_col)
+        logs, _ = database.get_logs(host='192.0.2.10')
+        self.assertEqual(logs[0]['raw'], 'upstream timed out')
+
+        #Distinct raw packet is preserved
+        inserted2 = database.insert_log('192.0.2.10', 'nginx', 'WARN', 'slow response', raw='<28>nginx: slow response')
+        raw_col2 = conn.execute('SELECT raw FROM logs WHERE id=?', (inserted2['id'],)).fetchone()[0]
+        self.assertEqual(raw_col2, '<28>nginx: slow response')
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+                # 2. Secret masking & preservation on /api/settings + Same-Origin checks
+                self.assertEqual((await client.post('/api/settings', json={'retention_days': 7}, headers={'Origin': 'http://evil.example'})).status_code, 403)
+                self.assertEqual((await client.post('/api/logs/clear', headers={'Origin': 'http://evil.example'})).status_code, 403)
+
+                save_res = await client.post('/api/settings', json={
+                    'telegram_bot_token': 'secret-tg-token',
+                    'telegram_chat_id': '12345',
+                    'ntfy_topic': 'secret-ntfy-topic',
+                })
+                self.assertEqual(save_res.status_code, 200)
+                get_res = (await client.get('/api/settings')).json()
+                self.assertEqual(get_res['telegram_bot_token'], '********')
+                self.assertEqual(get_res['ntfy_topic'], '********')
+                self.assertTrue(get_res['telegram_bot_token_configured'])
+                self.assertTrue(get_res['ntfy_topic_configured'])
+
+                # Saving back masked placeholders keeps underlying secrets intact
+                await client.post('/api/settings', json={
+                    'telegram_bot_token': '********',
+                    'ntfy_topic': '********',
+                    'alert_min_level': 'WARN',
+                })
+                self.assertEqual(database.get_all_settings()['telegram_bot_token'], 'secret-tg-token')
+                self.assertEqual(database.get_all_settings()['ntfy_topic'], 'secret-ntfy-topic')
+
+                # 3. 24h Histogram endpoint & since/until range filter
+                hist = (await client.get('/api/logs/histogram?host=192.0.2.10')).json()
+                self.assertEqual(len(hist['buckets']), 24)
+                self.assertEqual(sum(b['total'] for b in hist['buckets']), 2)
+                self.assertEqual(sum(b['error'] for b in hist['buckets']), 1)
+                self.assertEqual(sum(b['warn'] for b in hist['buckets']), 1)
+
+                future_res = (await client.get('/api/logs?since=2099-01-01T00:00:00Z')).json()
+                self.assertEqual(future_res['total'], 0)
+        asyncio.run(check())
+
+    def test_incidents_ignore_and_temporary_mute_suppress_reopen_and_alerts(self):
+        import asyncio, httpx, main, alerter
+        from unittest.mock import AsyncMock
+        database.save_all_settings({
+            'alert_min_level': 'WARN',
+            'alert_threshold_count': 1,
+            'ntfy_enabled': True,
+            'ntfy_topic': 'mute-test-topic',
+        })
+        database.insert_log('192.0.2.55', 'homematic', 'WARN', 'xmlrpc ping timeout')
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+                inc = (await client.get('/api/incidents')).json()['incidents'][0]
+                fp = inc['fingerprint']
+
+                # Permanently ignore incident
+                res = await client.post(f'/api/incidents/{fp}', json={'status': 'ignored'})
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual((await client.get('/api/incidents?state=open')).json()['total'], 0)
+                self.assertEqual((await client.get('/api/incidents?state=ignored')).json()['total'], 1)
+
+                # Subsequent identical warning increments count but stays ignored AND does not send alert
+                saved = database.insert_log('192.0.2.55', 'homematic', 'WARN', 'xmlrpc ping timeout')
+                self.assertEqual((await client.get('/api/incidents?state=open')).json()['total'], 0)
+                ignored_list = (await client.get('/api/incidents?state=ignored')).json()['incidents']
+                self.assertEqual(ignored_list[0]['occurrences'], 2)
+
+                with patch.object(alerter, 'send_ntfy_alert', new=AsyncMock(return_value=True)) as ntfy_mock:
+                    await alerter.process_alert(saved)
+                    ntfy_mock.assert_not_awaited()
+
+                # Temporary mute (24h) sets muted_until
+                res2 = await client.post(f'/api/incidents/{fp}', json={'status': 'ignored', 'mute_hours': 24})
+                self.assertIsNotNone(res2.json()['muted_until'])
+        asyncio.run(check())
 
 
 if __name__ == '__main__':

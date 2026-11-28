@@ -100,8 +100,12 @@
         try {
             const body = {};
             for (const name of ['level', 'host', 'app', 'search']) body[name] = byId(`filter-${name}`).value;
+            const sinceVal = byId('filter-since')?.value || '';
+            const untilVal = byId('filter-until')?.value || '';
+            if (sinceVal && !isNaN(new Date(sinceVal).getTime())) body.since = new Date(sinceVal).toISOString();
+            if (untilVal && !isNaN(new Date(untilVal).getTime())) body.until = new Date(untilVal).toISOString();
             const period = byId('filter-period').value;
-            if (period !== 'ALL') body.hours = Number(period);
+            if (period !== 'ALL' && !body.since && !body.until) body.hours = Number(period);
             body.exclude_hosts = Array.from(excludedHosts);
             if (typeof excludedLevels !== 'undefined') body.exclude_levels = Array.from(excludedLevels);
             body.limit = Number(byId('ai-sample-limit').value);

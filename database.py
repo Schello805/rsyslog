@@ -45,9 +45,40 @@ def close_db_connection() -> None:
         _local.connection = None
 
 
+_settings_lock = threading.RLock()
+_settings_cache: Dict[str, Dict[str, str]] = {}
+_parsed_rules_cache: Dict[str, List[Dict[str, Any]]] = {}
+
+
+def invalidate_settings_cache() -> None:
+    """Clears cached settings for the active database."""
+    with _settings_lock:
+        _settings_cache.pop(str(config.DATABASE_PATH), None)
+
+
+def _raw_settings_map() -> Dict[str, str]:
+    db_key = str(config.DATABASE_PATH)
+    with _settings_lock:
+        cached = _settings_cache.get(db_key)
+        if cached is not None:
+            return dict(cached)
+    conn = get_db_connection()
+    rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    mapping = {row["key"]: row["value"] for row in rows}
+    with _settings_lock:
+        _settings_cache[db_key] = dict(mapping)
+    return mapping
+
+
 def init_db() -> None:
     """Creates tables and indices if they do not exist."""
+    invalidate_settings_cache()
     conn = get_db_connection()
+    try:
+        if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL;")
+    except Exception:
+        pass
     with conn:
         conn.execute(
             """
@@ -147,32 +178,24 @@ def normalize_recorded_sources():
 
 
 def get_setting(key: str, default: Any = None) -> Any:
-    """Retrieves a single setting from the database or returns default."""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
-    row = cursor.fetchone()
-    if row:
-        return row["value"]
-    return default
+    """Retrieves a single setting from the in-memory cache (backed by SQLite) or returns default."""
+    return _raw_settings_map().get(key, default)
 
 
 def set_setting(key: str, value: Any) -> None:
-    """Saves a setting value in the database."""
+    """Saves a setting value in the database and refreshes the cache."""
     conn = get_db_connection()
     with conn:
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, str(value)),
         )
+    invalidate_settings_cache()
 
 
 def get_all_settings() -> Dict[str, Any]:
-    """Retrieves all settings, falling back to .env / config defaults."""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings")
-    db_settings = {row["key"]: row["value"] for row in cursor.fetchall()}
+    """Retrieves all settings from cache/SQLite, falling back to .env / config defaults."""
+    db_settings = _raw_settings_map()
 
     # Helper for boolean conversion
     def as_bool(val, default_val):
@@ -192,12 +215,22 @@ def get_all_settings() -> Dict[str, Any]:
     ntfy_topic = db_settings.get("ntfy_topic", config.NTFY_TOPIC)
     ntfy_server = db_settings.get("ntfy_server", config.NTFY_SERVER or "https://ntfy.sh")
 
-    try:
-        rules = json.loads(db_settings.get('alert_rules', '[]'))
-        from custom_alerts import validate_rules
-        rules = validate_rules(rules)
-    except (ValueError, TypeError):
-        rules = []
+    raw_rules = db_settings.get('alert_rules', '[]')
+    with _settings_lock:
+        cached_rules = _parsed_rules_cache.get(raw_rules)
+    if cached_rules is not None:
+        rules = [dict(r) for r in cached_rules]
+    else:
+        try:
+            parsed_rules = json.loads(raw_rules)
+            from custom_alerts import validate_rules
+            rules = validate_rules(parsed_rules)
+            with _settings_lock:
+                if len(_parsed_rules_cache) > 32:
+                    _parsed_rules_cache.clear()
+                _parsed_rules_cache[raw_rules] = [dict(r) for r in rules]
+        except (ValueError, TypeError):
+            rules = []
 
     return {
         'alert_rules': rules,
@@ -260,6 +293,7 @@ def save_all_settings(settings: Dict[str, Any]) -> None:
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (str(k), str(v)),
             )
+    invalidate_settings_cache()
 
     if {'dns_servers','dns_search_domain'} & settings.keys():
         from host_resolution import reset_dns_cache
@@ -321,6 +355,10 @@ def delete_logs_older_than(days: int, max_records: Optional[int] = None) -> int:
     if count:
         from metrics_cache import invalidate
         invalidate()
+        try:
+            conn.execute('PRAGMA incremental_vacuum(500)')
+        except Exception:
+            pass
         conn.execute('PRAGMA wal_checkpoint(PASSIVE)')
     return count
 
@@ -391,6 +429,8 @@ def insert_log(
             discarded('storage')
             return None
     try:
+        stored_raw = None if (not raw or raw == clean_msg) else raw
+        received_iso = datetime.now(timezone.utc).isoformat()
         with (nullcontext() if _batch else conn):
             cursor = conn.cursor()
             cursor.execute(
@@ -405,15 +445,15 @@ def insert_log(
                     normalized_level,
                     facility or "user",
                     clean_msg,
-                    raw or clean_msg,
+                    stored_raw,
                     json.dumps(metadata or {}, ensure_ascii=False),
-                    datetime.now(timezone.utc).isoformat(),
+                    received_iso,
                 ),
             )
             log_id = cursor.lastrowid
             from incidents import record
             record(conn, dict(host=clean_host,app=clean_app,level=normalized_level,message=clean_msg,
-                              timestamp=timestamp,received_at=datetime.now(timezone.utc).isoformat()))
+                              timestamp=timestamp,received_at=received_iso))
     except sqlite3.OperationalError as exc:
         if not _batch and apply_ingestion_rules and getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
             from ingestion_counters import discarded
@@ -518,33 +558,25 @@ def get_total_logs_count_fast(conn=None) -> int:
     return snapshot('total_logs_count', 30, _compute)
 
 
-def get_logs(
-    page: int = 1,
-    per_page: int = 50,
+def _build_log_filter_conditions(
     level: Optional[str] = None,
     host: Optional[str] = None,
     app: Optional[str] = None,
     search: Optional[str] = None,
     hours: Optional[int] = None,
-    sort_by: str = "timestamp",
-    sort_order: str = "desc",
+    since: Optional[str] = None,
+    until: Optional[str] = None,
     exclude_hosts: Optional[List[str]] = None,
     warning_only: bool = False,
     exclude_levels: Optional[List[str]] = None,
-) -> Tuple[List[Dict[str, Any]], int]:
-    """
-    Retrieves filtered logs with pagination.
-    Returns (records, total_matching_records).
-    """
-    conn = get_db_connection()
-    conditions = []
+) -> Tuple[List[str], List[Any]]:
+    conditions: List[str] = []
     params: List[Any] = []
 
     if warning_only:
         conditions.append("level IN ('WARN', 'WARNING', 'ERROR', 'CRITICAL', 'ALERT', 'EMERGENCY')")
 
     if level and level.strip() and level.upper() != "ALL":
-        # Supports filtering multiple levels or single
         lvl = level.strip().upper()
         if lvl == "ERROR_CRITICAL":
             conditions.append("level IN ('ERROR', 'CRITICAL', 'EMERGENCY', 'ALERT')")
@@ -589,13 +621,63 @@ def get_logs(
         params.append(app.strip())
 
     if search and search.strip():
-        search_term = f"%{search.strip()}%"
-        conditions.append("(message LIKE ? OR host LIKE ? OR app LIKE ? OR EXISTS (SELECT 1 FROM host_aliases WHERE host_aliases.host=logs.host AND name LIKE ?))")
-        params.extend([search_term, search_term, search_term, search_term])
+        raw_search = search.strip()
+        search_term = f"%{raw_search}%"
+        matching_alias_hosts = [h for h, alias in get_host_aliases().items() if raw_search.casefold() in str(alias).casefold()]
+        if matching_alias_hosts:
+            placeholders = ','.join('?' for _ in matching_alias_hosts)
+            conditions.append(f"(message LIKE ? OR host LIKE ? OR app LIKE ? OR host IN ({placeholders}))")
+            params.extend([search_term, search_term, search_term, *matching_alias_hosts])
+        else:
+            conditions.append("(message LIKE ? OR host LIKE ? OR app LIKE ?)")
+            params.extend([search_term, search_term, search_term])
 
-    if hours is not None:
-        conditions.append("julianday(COALESCE(NULLIF(received_at,''),timestamp)) >= julianday('now', ?)")
+    if since and since.strip():
+        conditions.append(f"{RECEIPT_SQL} >= julianday(?)")
+        params.append(since.strip())
+    if until and until.strip():
+        conditions.append(f"{RECEIPT_SQL} <= julianday(?)")
+        params.append(until.strip())
+    if hours is not None and not (since and since.strip()) and not (until and until.strip()):
+        conditions.append(f"{RECEIPT_SQL} >= julianday('now', ?)")
         params.append(f'-{int(hours)} hours')
+
+    return conditions, params
+
+
+def get_logs(
+    page: int = 1,
+    per_page: int = 50,
+    level: Optional[str] = None,
+    host: Optional[str] = None,
+    app: Optional[str] = None,
+    search: Optional[str] = None,
+    hours: Optional[int] = None,
+    sort_by: str = "timestamp",
+    sort_order: str = "desc",
+    exclude_hosts: Optional[List[str]] = None,
+    warning_only: bool = False,
+    exclude_levels: Optional[List[str]] = None,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Retrieves filtered logs with pagination.
+    Returns (records, total_matching_records).
+    """
+    conn = get_db_connection()
+    conditions, params = _build_log_filter_conditions(
+        level=level,
+        host=host,
+        app=app,
+        search=search,
+        hours=hours,
+        since=since,
+        until=until,
+        exclude_hosts=exclude_hosts,
+        warning_only=warning_only,
+        exclude_levels=exclude_levels,
+    )
 
     where_clause = ""
     if conditions:
@@ -617,7 +699,7 @@ def get_logs(
     # 1. Paginated data query first
     offset = max(0, (page - 1) * per_page)
     data_sql = f"""
-        SELECT id, timestamp, host, app, level, facility, message, raw, metadata
+        SELECT id, timestamp, host, app, level, facility, message, COALESCE(raw, message) AS raw, metadata
         FROM logs
         {where_clause}
         ORDER BY {order_expression} {direction}, id {direction}
@@ -636,7 +718,8 @@ def get_logs(
         except (ValueError, TypeError):
             log['metadata'] = {}
 
-    # 2. Total count determination
+    # 2. Total count determination (bounded to avoid full multi-million table scans on LIKE searches)
+    count_cap = 50000
     if not where_clause:
         total_count = get_total_logs_count_fast(conn)
     elif page == 1 and len(logs) < per_page:
@@ -644,10 +727,84 @@ def get_logs(
     else:
         cache_key = f"count:{where_clause}:{tuple(params)}"
         from metrics_cache import snapshot
-        count_sql = f"SELECT COUNT(*) FROM logs {where_clause}"
+        count_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs {where_clause} LIMIT {count_cap + 1})"
         total_count = snapshot(cache_key, 20, lambda: conn.execute(count_sql, params).fetchone()[0])
 
     return logs, total_count
+
+
+def get_log_histogram(
+    level: Optional[str] = None,
+    host: Optional[str] = None,
+    app: Optional[str] = None,
+    search: Optional[str] = None,
+    exclude_hosts: Optional[List[str]] = None,
+    exclude_levels: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Returns 24 hourly log volume buckets by severity over the last 24 hours."""
+    from datetime import datetime, timezone, timedelta
+    conn = get_db_connection()
+    conditions, params = _build_log_filter_conditions(
+        level=level,
+        host=host,
+        app=app,
+        search=search,
+        exclude_hosts=exclude_hosts,
+        exclude_levels=exclude_levels,
+    )
+    now_dt = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    start_dt = now_dt - timedelta(hours=24)
+    conditions.insert(0, f"{RECEIPT_SQL} >= julianday(?)")
+    params.insert(0, start_dt.isoformat())
+    conditions.insert(1, "NOT (app='resource-monitor' AND message='HEARTBEAT')")
+    where_sql = "WHERE " + " AND ".join(conditions)
+
+    buckets = []
+    bucket_map = {}
+    for idx in range(24):
+        b_start = start_dt + timedelta(hours=idx)
+        b_end = b_start + timedelta(hours=1)
+        entry = {
+            "bucket": idx,
+            "start": b_start.isoformat(),
+            "end": b_end.isoformat(),
+            "info": 0,
+            "warn": 0,
+            "error": 0,
+            "critical": 0,
+            "total": 0,
+        }
+        buckets.append(entry)
+        bucket_map[idx] = entry
+
+    sql = f"""
+        SELECT
+            CAST((({RECEIPT_SQL} - julianday(?)) * 24.0) AS INTEGER) AS b_idx,
+            level,
+            COUNT(*) AS cnt
+        FROM logs
+        {where_sql}
+        GROUP BY b_idx, level
+    """
+    for row in conn.execute(sql, [start_dt.isoformat(), *params]).fetchall():
+        b_idx = row["b_idx"]
+        if b_idx is None:
+            continue
+        b_idx = max(0, min(23, int(b_idx)))
+        target = bucket_map[b_idx]
+        lvl = (row["level"] or "INFO").upper()
+        cnt = int(row["cnt"] or 0)
+        if lvl in ("CRITICAL", "ALERT", "EMERGENCY"):
+            target["critical"] += cnt
+        elif lvl == "ERROR":
+            target["error"] += cnt
+        elif lvl in ("WARN", "WARNING"):
+            target["warn"] += cnt
+        else:
+            target["info"] += cnt
+        target["total"] += cnt
+
+    return buckets
 
 
 def get_stats() -> Dict[str, Any]:
@@ -841,7 +998,7 @@ def get_dashboard_summary():
     unassigned = [host for host in hosts.values() if host['source_ip'] is None]
     devices = sorted((host for host in hosts.values() if host['source_ip'] is not None), key=lambda h: (h['status'] != 'offline', -max(h['heartbeat_last_seen'] or 0, h.get('last_activity') or 0), h['host'].lower()))
     def entries(extra='', prioritize=False):
-        query = f"""SELECT id,timestamp,host,app,level,facility,message,raw,metadata
+        query = f"""SELECT id,timestamp,host,app,level,facility,message,COALESCE(raw, message) AS raw,metadata
             FROM logs WHERE NOT (app='resource-monitor' AND message='HEARTBEAT') {extra}"""
         if prioritize:
             # Equality on level uses its existing index (including rowid order).

@@ -31,7 +31,7 @@ Befehle. occurrences nennt die Häufigkeit innerhalb der Auswahl, timestamp den 
 
 def same_origin(request):
     origin = request.headers.get('origin')
-    if origin and origin.rstrip('/') != str(request.base_url).rstrip('/'):
+    if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and origin.rstrip('/') != str(request.base_url).rstrip('/')):
         raise HTTPException(403, 'Diese Aktion muss aus derselben App erfolgen.')
 
 
@@ -84,6 +84,8 @@ class Filters(BaseModel):
     app: str = Field('ALL', max_length=255)
     search: str = Field('', max_length=1000)
     hours: int | None = Field(None, ge=1, le=8760)
+    since: str | None = Field(None, max_length=64)
+    until: str | None = Field(None, max_length=64)
     exclude_hosts: list[str] = Field(default_factory=list, max_length=200)
     exclude_levels: list[str] = Field(default_factory=list, max_length=20)
     limit: Literal[25,50,100] = 100
@@ -105,7 +107,8 @@ async def preview(body: Filters, request: Request):
         if now - _snapshots[token]['created'] > 600:
             del _snapshots[token]
     rows, total = await asyncio.to_thread(get_logs, per_page=body.limit, level=body.level, host=body.host, app=body.app,
-        search=body.search, hours=body.hours, exclude_hosts=body.exclude_hosts, exclude_levels=body.exclude_levels,
+        search=body.search, hours=body.hours, since=body.since, until=body.until,
+        exclude_hosts=body.exclude_hosts, exclude_levels=body.exclude_levels,
         sort_by='received', sort_order='desc', warning_only=True)
     grouped = {}
     for row in rows:

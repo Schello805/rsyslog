@@ -4,10 +4,11 @@ Dispatches critical notifications to Telegram and/or Ntfy with threshold-based
 triggers (e.g., immediate, after 2+ occurrences), host-filtering, and spam cooldowns.
 """
 
+import asyncio
 import html
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import httpx
 from config import config
 import database
@@ -20,6 +21,85 @@ _incident_timestamps: Dict[str, List[float]] = {}
 # In-memory history of last sent alerts for throttling cooldown: fingerprint -> last_sent_ts
 _last_sent_timestamps: Dict[str, float] = {}
 _incident_hosts: Dict[str, str] = {}
+
+_http_client: Optional[httpx.AsyncClient] = None
+_http_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Returns a loop-bound pooled AsyncClient for outbound alert webhooks."""
+    global _http_client, _http_client_loop
+    loop = asyncio.get_running_loop()
+    if _http_client is None or _http_client.is_closed or _http_client_loop is not loop:
+        _http_client = httpx.AsyncClient(
+            timeout=8.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+        _http_client_loop = loop
+    return _http_client
+
+
+async def close_http_client() -> None:
+    global _http_client, _http_client_loop
+    if _http_client is not None and not _http_client.is_closed:
+        try:
+            await _http_client.aclose()
+        except Exception:
+            pass
+    _http_client = None
+    _http_client_loop = None
+
+
+class AlertDispatcher:
+    """Bounded async background queue decoupling alert HTTP calls from Syslog ingestion."""
+
+    def __init__(self) -> None:
+        self.queue: Optional[asyncio.Queue] = None
+        self.task: Optional[asyncio.Task] = None
+        self.running: bool = False
+
+    async def start(self) -> None:
+        if self.task is not None:
+            return
+        self.queue = asyncio.Queue(maxsize=500)
+        self.running = True
+        self.task = asyncio.create_task(self._worker())
+
+    async def submit(self, log: Dict[str, Any], handler: Optional[Callable[[Dict[str, Any]], Any]] = None) -> None:
+        fn = handler or process_alert
+        if not self.running or self.queue is None:
+            await fn(log)
+            return
+        try:
+            self.queue.put_nowait((log, fn))
+        except asyncio.QueueFull:
+            logger.warning("Alert queue full; dropping notification candidate for %s", log.get("host"))
+
+    async def _worker(self) -> None:
+        while True:
+            item = await self.queue.get()
+            if item is None:
+                self.queue.task_done()
+                return
+            log, fn = item
+            try:
+                await fn(log)
+            except Exception:
+                logger.exception("Background alert processing failed")
+            finally:
+                self.queue.task_done()
+
+    async def stop(self) -> None:
+        self.running = False
+        if self.task and self.queue is not None:
+            await self.queue.put(None)
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+            self.queue = None
+        await close_http_client()
+
+
+alert_dispatcher = AlertDispatcher()
 
 
 def get_severity_score(level: str) -> int:
@@ -110,6 +190,10 @@ async def send_telegram_alert(
     if occurrence_count > 1:
         threshold_notice = f"\n📊 <b>Schwelle erreicht:</b> {occurrence_count}. Auftreten innerhalb von {window_minutes} Min!\n"
 
+    from network_utils import build_log_deep_link
+    deep_link = build_log_deep_link(str(log.get("host", "")), app=str(log.get("app", "")))
+    link_html = f'\n\n🔗 <a href="{html.escape(deep_link, quote=True)}">Logs im Dashboard öffnen</a>' if deep_link else ""
+
     text = (
         f"{level_emoji} <b>Syslog Alarm: {lvl_clean}</b>\n"
         f"{threshold_notice}\n"
@@ -117,6 +201,7 @@ async def send_telegram_alert(
         f"📦 <b>Dienst:</b> <code>{app_clean}</code>\n"
         f"⏰ <b>Zeit:</b> {ts_clean}\n\n"
         f"📝 <b>Nachricht:</b>\n<pre>{msg_preview}</pre>"
+        f"{link_html}"
     )
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -128,13 +213,13 @@ async def send_telegram_alert(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(url, json=payload)
-            if resp.status_code == 200:
-                logger.info(f"Telegram alert sent successfully for {host_clean}/{app_clean}")
-                return True
-            else:
-                logger.warning(f"Telegram alert failed ({resp.status_code}): {resp.text}")
+        client = _get_http_client()
+        resp = await client.post(url, json=payload)
+        if resp.status_code == 200:
+            logger.info(f"Telegram alert sent successfully for {host_clean}/{app_clean}")
+            return True
+        else:
+            logger.warning(f"Telegram alert failed ({resp.status_code}): {resp.text}")
     except Exception as e:
         logger.error(f"Error sending Telegram alert: {e}")
 
@@ -164,22 +249,28 @@ async def send_ntfy_alert(
     if occurrence_count > 1:
         title += f" ({occurrence_count}x in {window_minutes}m)"
 
+    from network_utils import build_log_deep_link
+    deep_link = build_log_deep_link(str(log.get("host", "")), app=str(log.get("app", "")))
     body = f"[{log.get('timestamp')}]\n{log.get('message')}"
+    if deep_link:
+        body += f"\n\nDashboard: {deep_link}"
 
     headers = {
         "Title": title,
         "Priority": priority,
         "Tags": tags,
     }
+    if deep_link:
+        headers["Click"] = deep_link
 
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(url, content=body.encode("utf-8"), headers=headers)
-            if resp.status_code == 200:
-                logger.info("Ntfy alert sent successfully.")
-                return True
-            else:
-                logger.warning(f"Ntfy alert failed ({resp.status_code}): {resp.text}")
+        client = _get_http_client()
+        resp = await client.post(url, content=body.encode("utf-8"), headers=headers)
+        if resp.status_code == 200:
+            logger.info("Ntfy alert sent successfully.")
+            return True
+        else:
+            logger.warning(f"Ntfy alert failed ({resp.status_code}): {resp.text}")
     except Exception as e:
         logger.error(f"Error sending Ntfy alert: {e}")
 
@@ -196,6 +287,11 @@ async def process_alert(log: Dict[str, Any]) -> None:
     host = log.get("host", "unknown")
     if is_host_ignored(host, settings.get("alert_ignore_hosts", "")):
         logger.debug(f"Alert ignored for host: {host}")
+        return
+
+    from incidents import is_incident_muted
+    if is_incident_muted(host, log.get("app", "syslog"), log.get("level", "INFO"), log.get("message", "")):
+        logger.debug(f"Alert muted via incident state for host: {host}")
         return
 
     from custom_alerts import process_message_rules

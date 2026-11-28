@@ -4,8 +4,23 @@ import time
 import threading
 
 _pressure = threading.Event()
+_disk_cache_lock = threading.Lock()
+_disk_cache = {}
 from pathlib import Path
 from config import config
+
+
+def _cached_disk_usage(db_dir: Path, ttl_seconds: float = 5.0):
+    key = str(db_dir)
+    now = time.monotonic()
+    with _disk_cache_lock:
+        entry = _disk_cache.get(key)
+        if entry and now - entry[0] < ttl_seconds:
+            return entry[1]
+    disk = shutil.disk_usage(db_dir)
+    with _disk_cache_lock:
+        _disk_cache[key] = (now, disk)
+    return disk
 
 
 def usage(conn):
@@ -16,10 +31,11 @@ def usage(conn):
             'reusable_bytes': free*page_size}
 
 
-def limit_bytes(conn):
-    row = conn.execute("SELECT value FROM settings WHERE key='max_database_mb'").fetchone()
+def limit_bytes(conn=None):
+    import database
+    raw = database.get_setting('max_database_mb', 0)
     try:
-        return max(0, int(row[0])) * 1024 * 1024 if row else 0
+        return max(0, int(raw)) * 1024 * 1024 if raw else 0
     except (ValueError, TypeError):
         return 0
 
@@ -27,7 +43,7 @@ def limit_bytes(conn):
 def can_accept(conn, estimated_bytes):
     try:
         db_dir = Path(config.DATABASE_PATH).resolve().parent
-        disk = shutil.disk_usage(db_dir)
+        disk = _cached_disk_usage(db_dir, ttl_seconds=5.0)
         if disk.free < 250 * 1024 * 1024 or (disk.total > 0 and (disk.free / disk.total) < 0.02):
             _pressure.set()
             return False
@@ -79,7 +95,13 @@ def trim_database():
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='incidents'").fetchone():
             with conn:
                 conn.execute("DELETE FROM incidents WHERE julianday(last_seen) < COALESCE((SELECT MIN(julianday(COALESCE(NULLIF(received_at,''),timestamp))) FROM logs),julianday('now'))")
+        try:
+            conn.execute('PRAGMA incremental_vacuum(500)')
+        except Exception:
+            pass
         conn.execute('PRAGMA wal_checkpoint(PASSIVE)')
+        with _disk_cache_lock:
+            _disk_cache.clear()
         from metrics_cache import invalidate
         invalidate()
     return deleted

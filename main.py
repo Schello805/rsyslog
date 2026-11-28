@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from alerter import (
+    alert_dispatcher,
     process_alert,
     send_test_alert,
     test_ntfy_config,
@@ -40,6 +41,7 @@ from database import (
     get_all_settings,
     get_db_connection,
     get_filter_options,
+    get_log_histogram,
     get_logs,
     get_stats,
     init_db,
@@ -111,6 +113,7 @@ async def lifespan(app: FastAPI):
     # Start UDP & TCP Syslog servers
     logger.info("Starting Syslog background listeners...")
     await log_writer.start()
+    await alert_dispatcher.start()
     await server_manager.start()
 
     logger.info(
@@ -127,6 +130,7 @@ async def lifespan(app: FastAPI):
         try:
             await server_manager.stop()
         finally:
+            await alert_dispatcher.stop()
             await log_writer.stop()
             unregister_log_subscriber(websocket_broadcaster)
         logger.info("RSyslog Web stopped.")
@@ -229,6 +233,28 @@ async def api_network_info(request: Request):
     return get_network_connection_info(req_host)
 
 
+SECRET_MASK = "********"
+
+
+def require_same_origin(request: Request, message: str = "Aktion bitte aus derselben App starten.") -> None:
+    origin = request.headers.get("origin")
+    if request.headers.get("sec-fetch-site") == "cross-site" or (
+        origin and origin.rstrip("/") != str(request.base_url).rstrip("/")
+    ):
+        raise HTTPException(403, message)
+
+
+def public_settings_payload(settings: Dict[str, Any]) -> Dict[str, Any]:
+    masked = dict(settings)
+    has_tg = bool(masked.get("telegram_bot_token"))
+    has_ntfy = bool(masked.get("ntfy_topic"))
+    masked["telegram_bot_token_configured"] = has_tg
+    masked["telegram_bot_token"] = SECRET_MASK if has_tg else ""
+    masked["ntfy_topic_configured"] = has_ntfy
+    masked["ntfy_topic"] = SECRET_MASK if has_ntfy else ""
+    return masked
+
+
 @app.get("/api/logs")
 async def api_get_logs(
     page: int = Query(1, ge=1),
@@ -238,6 +264,8 @@ async def api_get_logs(
     app: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     hours: Optional[int] = Query(None, ge=1, le=8760),
+    since: Optional[str] = Query(None, max_length=64),
+    until: Optional[str] = Query(None, max_length=64),
     sort_by: Literal['received', 'timestamp', 'level', 'host', 'app', 'message'] = Query('received'),
     sort_order: Literal['asc', 'desc'] = Query('desc'),
     exclude_host: Optional[List[str]] = Query(None, max_length=200),
@@ -252,6 +280,8 @@ async def api_get_logs(
         app=app,
         search=search,
         hours=hours,
+        since=since,
+        until=until,
         sort_by=sort_by,
         sort_order=sort_order,
         exclude_hosts=exclude_host,
@@ -260,9 +290,37 @@ async def api_get_logs(
     return {
         "logs": logs,
         "total": total,
+        "total_capped": total > 50000,
         "page": page,
         "per_page": per_page,
     }
+
+
+@app.get("/api/logs/histogram")
+async def api_get_logs_histogram(
+    level: Optional[str] = Query(None),
+    host: Optional[str] = Query(None),
+    app: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    exclude_host: Optional[List[str]] = Query(None, max_length=200),
+    exclude_level: Optional[List[str]] = Query(None, max_length=20),
+):
+    """Returns 24-hour hourly log counts grouped by severity."""
+    cache_key = f"hist:{level}:{host}:{app}:{search}:{tuple(exclude_host or ())}:{tuple(exclude_level or ())}"
+    buckets = await asyncio.to_thread(
+        snapshot,
+        cache_key,
+        10,
+        lambda: get_log_histogram(
+            level=level,
+            host=host,
+            app=app,
+            search=search,
+            exclude_hosts=exclude_host,
+            exclude_levels=exclude_level,
+        ),
+    )
+    return {"buckets": buckets}
 
 
 class HostNamePayload(BaseModel):
@@ -271,7 +329,8 @@ class HostNamePayload(BaseModel):
 
 
 @app.put('/api/hosts/name')
-async def api_set_host_name(payload: HostNamePayload):
+async def api_set_host_name(payload: HostNamePayload, request: Request):
+    require_same_origin(request)
     from database import set_host_alias
     if not payload.host.strip() or any(ord(char) < 32 for char in payload.name):
         raise HTTPException(422, 'Bitte einen gültigen Host und einen einzeiligen Anzeigenamen verwenden')
@@ -388,18 +447,19 @@ async def api_post_log(request: Request):
     if saved is None:
         return JSONResponse(status_code=202, content={"success": True, "discarded": True, "reason": "Meldung durch Aufnahmefilter oder Speichergrenze verworfen"})
 
-    # Trigger alerts and realtime broadcast
+    # Trigger realtime broadcast and non-blocking alert dispatch
     from monitoring import observe_log
     await observe_log(saved)
-    await process_alert(saved)
     await broadcast_log(saved)
+    await alert_dispatcher.submit(saved, process_alert)
 
     return {"success": True, "log": saved}
 
 
 @app.post("/api/logs/clear")
-async def api_clear_logs():
+async def api_clear_logs(request: Request):
     """Clears all stored logs from the database."""
+    require_same_origin(request, "Löschen bitte aus derselben App starten.")
     deleted_count = clear_all_logs()
     invalidate_metrics()
     return {"success": True, "deleted": deleted_count}
@@ -413,6 +473,8 @@ async def api_export_logs(
     app: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     hours: Optional[int] = Query(None, ge=1, le=8760),
+    since: Optional[str] = Query(None, max_length=64),
+    until: Optional[str] = Query(None, max_length=64),
     sort_by: Literal['received', 'timestamp', 'level', 'host', 'app', 'message'] = Query('received'),
     sort_order: Literal['asc', 'desc'] = Query('desc'),
     exclude_host: Optional[List[str]] = Query(None, max_length=200),
@@ -428,6 +490,8 @@ async def api_export_logs(
         app=app,
         search=search,
         hours=hours,
+        since=since,
+        until=until,
         sort_by=sort_by,
         sort_order=sort_order,
         exclude_hosts=exclude_host,
@@ -474,25 +538,31 @@ async def api_version():
 
 
 @app.post("/api/test-alert")
-async def api_trigger_test_alert():
+async def api_trigger_test_alert(request: Request):
     """Sends a test alert to configured channels (Telegram / Ntfy)."""
+    require_same_origin(request)
     results = await send_test_alert()
     return {"success": True, "results": results}
 
 
 @app.get("/api/settings")
 async def api_get_settings():
-    """Returns all current notification and threshold settings."""
-    return get_all_settings()
+    """Returns current notification and threshold settings with secrets masked."""
+    return JSONResponse(public_settings_payload(get_all_settings()), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/settings")
 async def api_save_settings(request: Request):
     """Saves updated notification and threshold settings."""
+    require_same_origin(request, "Einstellungen bitte aus derselben App speichern.")
     try:
         body = await request.json()
         if any(str(key).startswith("ai_") for key in body):
             raise ValueError("KI-Einstellungen bitte über /api/ai/settings speichern.")
+        if body.get("telegram_bot_token") == SECRET_MASK:
+            body.pop("telegram_bot_token", None)
+        if body.get("ntfy_topic") == SECRET_MASK:
+            body.pop("ntfy_topic", None)
         save_all_settings(body)
         invalidate_metrics()
         settings = get_all_settings()
@@ -502,16 +572,19 @@ async def api_save_settings(request: Request):
             from storage_policy import trim_database
             await asyncio.to_thread(trim_database)
         invalidate_metrics()
-        return {"success": True, "settings": settings}
+        return {"success": True, "settings": public_settings_payload(settings)}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/settings/test-telegram")
 async def api_test_telegram(request: Request):
-    """Tests Telegram bot credentials provided in payload."""
+    """Tests Telegram bot credentials provided in payload (or saved secret if masked)."""
+    require_same_origin(request)
     body = await request.json()
     token = body.get("token", "").strip()
+    if token == SECRET_MASK:
+        token = get_all_settings().get("telegram_bot_token", "").strip()
     chat_id = body.get("chat_id", "").strip()
     res = await test_telegram_config(token, chat_id)
     return res
@@ -519,9 +592,12 @@ async def api_test_telegram(request: Request):
 
 @app.post("/api/settings/test-ntfy")
 async def api_test_ntfy(request: Request):
-    """Tests Ntfy configuration provided in payload."""
+    """Tests Ntfy configuration provided in payload (or saved topic if masked)."""
+    require_same_origin(request)
     body = await request.json()
     topic = body.get("topic", "").strip()
+    if topic == SECRET_MASK:
+        topic = get_all_settings().get("ntfy_topic", "").strip()
     server = body.get("server", "https://ntfy.sh").strip()
     res = await test_ntfy_config(topic, server)
     return res
@@ -569,6 +645,10 @@ async def api_database_vacuum(request: Request):
         db_path = Path(config.DATABASE_PATH).resolve()
         conn = get_db_connection()
         conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        try:
+            conn.execute('PRAGMA auto_vacuum = INCREMENTAL')
+        except Exception:
+            pass
 
         use_tmp_vacuum = False
         try:

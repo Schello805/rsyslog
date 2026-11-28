@@ -79,6 +79,7 @@ def remove_host(host):
                     conn.execute("UPDATE settings SET value=? WHERE key='syslog_source_names'",(json.dumps(names),))
             except (ValueError,TypeError):
                 pass
+    database.invalidate_settings_cache()
     return count
 
 

@@ -3,14 +3,24 @@ Network utilities for RSyslog Web.
 Detects server LAN IP addresses and generates dynamic remote connection links.
 """
 
+import os
 import socket
 import subprocess
-from typing import Any, Dict, List
+import time
+import urllib.parse
+from typing import Any, Dict, List, Optional
 from config import config
 
+_ip_cache_ts: float = 0.0
+_ip_cache_values: List[str] = []
 
-def get_local_ip_addresses() -> List[str]:
+
+def get_local_ip_addresses(use_cache: bool = False) -> List[str]:
     """Detects available non-loopback IPv4 addresses on the host machine."""
+    global _ip_cache_ts, _ip_cache_values
+    now = time.monotonic()
+    if use_cache and _ip_cache_values and (now - _ip_cache_ts < 300.0):
+        return list(_ip_cache_values)
     ips = set()
 
     # 1. macOS ipconfig probe
@@ -60,7 +70,38 @@ def get_local_ip_addresses() -> List[str]:
         pass
 
     sorted_ips = sorted(list(ips))
-    return sorted_ips if sorted_ips else ["127.0.0.1"]
+    result = sorted_ips if sorted_ips else ["127.0.0.1"]
+    _ip_cache_ts = now
+    _ip_cache_values = list(result)
+    return result
+
+
+def get_dashboard_base_url() -> Optional[str]:
+    """Returns base URL for clickable deep links in alerts."""
+    explicit = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    ips = get_local_ip_addresses(use_cache=True)
+    primary = ips[0] if ips else "127.0.0.1"
+    if primary in ("127.0.0.1", "0.0.0.0", "localhost"):
+        return None
+    return f"http://{primary}:{config.WEB_PORT}"
+
+
+def build_log_deep_link(host: str, level: str = "ALL", app: str = "") -> Optional[str]:
+    """Builds a direct URL into the Logs view filtered for the alerting host/service."""
+    base = get_dashboard_base_url()
+    if not base:
+        return None
+    params: Dict[str, str] = {}
+    if host and host != "ALL":
+        params["host"] = host
+    if level and level != "ALL":
+        params["level"] = level
+    if app and app != "ALL":
+        params["app"] = app
+    query = f"?{urllib.parse.urlencode(params)}" if params else ""
+    return f"{base}/{query}#logs"
 
 
 def get_network_connection_info(request_host: str = "") -> Dict[str, Any]:

@@ -70,8 +70,8 @@ async def handle_incoming_log(raw_data: str, client_ip: str) -> Optional[Dict[st
 
     from monitoring import observe_log
     await observe_log(saved)
-    await alerter.process_alert(saved)
     await broadcast_log(saved)
+    await alerter.alert_dispatcher.submit(saved, alerter.process_alert)
 
     return saved
 
