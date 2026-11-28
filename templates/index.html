@@ -815,6 +815,8 @@
             if (logRequestController) logRequestController.abort();
             const controller = new AbortController();
             logRequestController = controller;
+            let timedOut = false;
+            const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 20000);
             document.getElementById('logs-loading').classList.remove('hidden');
             document.getElementById('logs-table').setAttribute('aria-busy', 'true');
             currentPage = page;
@@ -844,7 +846,7 @@
                 excludedLevels.forEach(lvl => params.append('exclude_level', lvl));
             }
             try {
-                const res = await fetch(`/api/logs?${params.toString()}`, { signal: controller.signal });
+                const res = await fetch(`/api/logs?${params.toString()}`, { cache: 'no-store', signal: controller.signal });
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
                 if (logRequestController !== controller) return;
@@ -852,10 +854,11 @@
                 updatePagination(data.page, data.per_page, data.total);
                 document.getElementById('filtered-count').innerText = data.total;
             } catch (err) {
-                if (err.name === 'AbortError') return;
+                if (err.name === 'AbortError' && !timedOut) return;
                 console.error('Error fetching logs:', err);
-                showToast('Fehler beim Laden der Logs', 'error');
+                showToast(timedOut ? 'Zeitüberschreitung beim Laden der Logs' : 'Fehler beim Laden der Logs', 'error');
             } finally {
+                clearTimeout(timer);
                 if (logRequestController === controller) {
                     document.getElementById('logs-loading').classList.add('hidden');
                     document.getElementById('logs-table').setAttribute('aria-busy', 'false');
@@ -1133,7 +1136,10 @@
         function activeWorkflow() {
             return ['logs', 'devices', 'incidents'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
         }
-        let dashboardRequestActive = false;
+        let dashboardRequestController = null;
+        let dashboardRequestStartedAt = 0;
+        let dashboardRetryTimer = null;
+        let lastDashboardSuccessAt = 0;
         let lastDashboardData = null;
         function dashboardStorage() { try { return window.localStorage; } catch (_) { return null; } }
         function dashboardTime(data) { return new Date(data.measured_at * 1000).toLocaleString('de-DE'); }
@@ -1180,24 +1186,44 @@
             for (const id of ['overview-attention','overview-latest','overview-devices']) document.getElementById(id).replaceChildren();
             document.getElementById('dashboard-updated').textContent = 'Logs gelöscht · Überblick wird neu geladen …';
         }
-        async function fetchStats() {
-            if (dashboardRequestActive || document.hidden || !['overview', 'devices'].includes(activeWorkflow())) return;
-            dashboardRequestActive = true;
+        async function fetchStats({ force = false } = {}) {
+            if (document.hidden || !['overview', 'devices'].includes(activeWorkflow())) return;
+            const staleActive = dashboardRequestController && (Date.now() - dashboardRequestStartedAt > 22000);
+            if (dashboardRequestController) {
+                if (!force && !staleActive) return;
+                dashboardRequestController.abort();
+                dashboardRequestController = null;
+            }
+            if (dashboardRetryTimer) { clearTimeout(dashboardRetryTimer); dashboardRetryTimer = null; }
             const controller = new AbortController();
+            dashboardRequestController = controller;
+            dashboardRequestStartedAt = Date.now();
             const timer = setTimeout(() => controller.abort(), 20000);
             try {
                 const response = await fetch('/api/dashboard', {cache:'no-store', signal:controller.signal});
                 if (!response.ok) throw new Error('Dashboard konnte nicht geladen werden');
                 const data = await response.json();
                 if (!DashboardCache.valid(data)) throw new Error('Unvollständige Dashboard-Daten');
+                if (dashboardRequestController !== controller) return;
                 renderDashboard(data);
                 lastDashboardData = data;
+                lastDashboardSuccessAt = Date.now();
                 DashboardCache.save(dashboardStorage(), data);
             } catch (error) {
+                if (dashboardRequestController !== controller) return;
                 document.getElementById('dashboard-updated').textContent = lastDashboardData
                     ? `Gespeicherter Stand vom ${dashboardTime(lastDashboardData)} · Aktualisierung fehlgeschlagen. Daten können veraltet sein; neuer Versuch automatisch.`
                     : 'Überblick konnte nicht geladen werden. Neuer Versuch automatisch; noch kein gespeicherter Stand vorhanden.';
-            } finally { clearTimeout(timer); dashboardRequestActive = false; }
+                if (!document.hidden && !lastDashboardData) {
+                    dashboardRetryTimer = setTimeout(() => fetchStats({ force: true }), 2500);
+                }
+            } finally {
+                clearTimeout(timer);
+                if (dashboardRequestController === controller) {
+                    dashboardRequestController = null;
+                    dashboardRequestStartedAt = 0;
+                }
+            }
         }
 
         function toggleLegacyHostOptions() {
@@ -1264,20 +1290,37 @@
             fetchLogs(1);
         }
 
+        let wsReconnectTimer = null;
+        let wsWasDisconnected = false;
+
         // WebSocket for Realtime Live Feed
         function initWebSocket() {
+            if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+            if (ws) {
+                try { ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; ws.close(); } catch (_) {}
+                ws = null;
+            }
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const wsUrl = `${protocol}//${window.location.host}/ws/logs`;
 
-            ws = new WebSocket(wsUrl);
+            const socket = new WebSocket(wsUrl);
+            ws = socket;
 
-            ws.onopen = () => {
+            socket.onopen = () => {
+                if (ws !== socket) return;
                 document.getElementById('status-indicator').className = 'w-2.5 h-2.5 rounded-full bg-emerald-500 live-pulse';
                 document.getElementById('status-text').innerText = 'Live verbunden';
+                if (wsWasDisconnected && !document.hidden) {
+                    wsWasDisconnected = false;
+                    refreshActiveView(true);
+                } else {
+                    wsWasDisconnected = false;
+                }
             };
 
-            ws.onmessage = (event) => {
-                if (!isLiveStreamActive) return;
+            socket.onmessage = (event) => {
+                if (ws !== socket || !isLiveStreamActive) return;
                 try {
                     const newLog = JSON.parse(event.data);
                     if (excludedHosts.has(newLog.host)) return;
@@ -1287,16 +1330,37 @@
                 } catch (error) { console.error('WS parse error:', error); }
             };
 
-            ws.onclose = () => {
+            socket.onclose = () => {
+                if (ws !== socket) return;
+                ws = null;
+                wsWasDisconnected = true;
                 document.getElementById('status-indicator').className = 'w-2.5 h-2.5 rounded-full bg-rose-500';
                 document.getElementById('status-text').innerText = 'Verbindung getrennt';
-                // Try reconnect in 3s
-                setTimeout(initWebSocket, 3000);
+                // Only auto-retry in foreground; background tabs reconnect on resume/visibilitychange.
+                if (!document.hidden && !wsReconnectTimer) {
+                    wsReconnectTimer = setTimeout(() => { wsReconnectTimer = null; initWebSocket(); }, 3000);
+                }
             };
 
-            ws.onerror = () => {
-                ws.close();
+            socket.onerror = () => {
+                if (ws !== socket) return;
+                try { socket.close(); } catch (_) {}
             };
+        }
+
+        function ensureWebSocket() {
+            if (document.hidden) return;
+            if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+                initWebSocket();
+                return;
+            }
+            if (ws.readyState === WebSocket.OPEN) {
+                try { ws.send('ping'); } catch (_) {
+                    try { ws.close(); } catch (__) {}
+                    ws = null;
+                    initWebSocket();
+                }
+            }
         }
 
         function toggleLiveStream() {
@@ -1566,8 +1630,22 @@
             document.getElementById('workflow-title').textContent = copy[key][0];
             document.getElementById('workflow-description').textContent = copy[key][1];
             restoreDashboard();
-            fetchStats();
+            fetchStats({ force: true });
             if (key === 'logs') { fetchFilters(); fetchLogs(currentPage); }
+        }
+
+        function refreshActiveView(force = false) {
+            if (document.hidden) return;
+            const key = activeWorkflow();
+            ensureWebSocket();
+            if (key === 'overview' || key === 'devices') {
+                restoreDashboard();
+                fetchStats({ force });
+            } else if (key === 'logs') {
+                fetchFilters();
+                fetchLogs(currentPage);
+            }
+            window.dispatchEvent(new CustomEvent('rsyslog-tab-resumed', { detail: { force } }));
         }
         window.addEventListener('rsyslog-host-removed', event => {
             const host = event.detail.host;
@@ -1618,8 +1696,21 @@
                 fetchStats();
             }, 10000);
             setInterval(fetchFilters, 60000);
+            const resumeView = () => {
+                if (document.hidden) return;
+                loadVersionInfo();
+                refreshActiveView(true);
+            };
             document.addEventListener('visibilitychange', () => {
-                if (!document.hidden) showWorkflow();
+                if (!document.hidden) resumeView();
+            });
+            document.addEventListener('resume', resumeView);
+            window.addEventListener('pageshow', (event) => {
+                if (event.persisted || !lastDashboardData) resumeView();
+            });
+            window.addEventListener('online', resumeView);
+            window.addEventListener('focus', () => {
+                if (Date.now() - lastDashboardSuccessAt > 10000 || !lastDashboardData) resumeView();
             });
             setInterval(() => {
                 if (logRequestController || !pendingLogRefresh || document.hidden || !isLiveStreamActive || location.hash !== '#logs') return;
