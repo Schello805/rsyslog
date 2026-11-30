@@ -70,6 +70,81 @@ def _raw_settings_map() -> Dict[str, str]:
     return mapping
 
 
+def _install_log_counter_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS log_counters (
+            host TEXT NOT NULL,
+            is_monitor INTEGER NOT NULL,
+            cnt INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (host, is_monitor)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_logs_cnt_ins AFTER INSERT ON logs
+        BEGIN
+            INSERT INTO log_counters(host, is_monitor, cnt)
+            VALUES (NEW.host, CASE WHEN NEW.app = 'host-monitor' THEN 1 ELSE 0 END, 1)
+            ON CONFLICT(host, is_monitor) DO UPDATE SET cnt = cnt + 1;
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_logs_cnt_del AFTER DELETE ON logs
+        BEGIN
+            UPDATE log_counters
+            SET cnt = MAX(0, cnt - 1)
+            WHERE host = OLD.host AND is_monitor = (CASE WHEN OLD.app = 'host-monitor' THEN 1 ELSE 0 END);
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_logs_cnt_upd AFTER UPDATE OF host, app ON logs
+        BEGIN
+            UPDATE log_counters
+            SET cnt = MAX(0, cnt - 1)
+            WHERE host = OLD.host AND is_monitor = (CASE WHEN OLD.app = 'host-monitor' THEN 1 ELSE 0 END);
+            INSERT INTO log_counters(host, is_monitor, cnt)
+            VALUES (NEW.host, CASE WHEN NEW.app = 'host-monitor' THEN 1 ELSE 0 END, 1)
+            ON CONFLICT(host, is_monitor) DO UPDATE SET cnt = cnt + 1;
+        END
+        """
+    )
+
+
+def rebuild_log_counters(conn: Optional[sqlite3.Connection] = None) -> None:
+    """Atomically populates log_counters from logs so O(1) counts stay exact."""
+    if conn is None:
+        conn = get_db_connection()
+    with conn:
+        _install_log_counter_triggers(conn)
+        conn.execute("DELETE FROM log_counters")
+        conn.execute(
+            """
+            INSERT INTO log_counters(host, is_monitor, cnt)
+            SELECT host, CASE WHEN app = 'host-monitor' THEN 1 ELSE 0 END AS is_m, COUNT(*)
+            FROM logs
+            GROUP BY host, is_m
+            """
+        )
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('migration_log_counters_v1', 'done') "
+            "ON CONFLICT(key) DO UPDATE SET value = 'done'"
+        )
+    invalidate_settings_cache()
+
+
+def ensure_log_counters() -> None:
+    """Background-safe one-time backfill for large existing databases."""
+    if get_setting("migration_log_counters_v1") == "done":
+        return
+    rebuild_log_counters()
+
+
 def init_db() -> None:
     """Creates tables and indices if they do not exist."""
     invalidate_settings_cache()
@@ -128,7 +203,12 @@ def init_db() -> None:
 
     with conn:
         conn.execute('CREATE TABLE IF NOT EXISTS source_dns (ip TEXT PRIMARY KEY, name TEXT NOT NULL)')
+        _install_log_counter_triggers(conn)
     normalize_recorded_sources()
+    if get_setting('migration_log_counters_v1') != 'done':
+        span = conn.execute('SELECT COALESCE(MAX(id) - MIN(id) + 1, 0) FROM logs').fetchone()[0]
+        if span <= 250000:
+            rebuild_log_counters(conn)
     from incidents import initialize
     initialize(conn)
     if not conn.execute("SELECT 1 FROM settings WHERE key='migration_quiet_availability_v1'").fetchone():
@@ -510,9 +590,12 @@ def insert_logs(entries):
 
 
 def get_distinct_hosts(conn=None) -> List[str]:
-    """Fast Index Skip Scan using recursive CTE on idx_logs_host."""
+    """Fast O(1) lookup via log_counters or Index Skip Scan fallback."""
     if conn is None:
         conn = get_db_connection()
+    if get_setting("migration_log_counters_v1") == "done":
+        rows = conn.execute("SELECT DISTINCT host FROM log_counters WHERE cnt > 0 ORDER BY host ASC").fetchall()
+        return [r[0] for r in rows if r[0]]
     query = """
     WITH RECURSIVE distinct_hosts(host) AS (
         SELECT MIN(host) FROM logs WHERE host IS NOT NULL
@@ -548,14 +631,17 @@ def get_distinct_apps(conn=None) -> List[str]:
 
 
 def get_total_logs_count_fast(conn=None) -> int:
-    """Fast cached or instant row count avoiding full index scans on large databases."""
+    """Instant O(1) row count from log_counters (avoiding 10M-row index scans)."""
     if conn is None:
         conn = get_db_connection()
+    if get_setting("migration_log_counters_v1") == "done":
+        row = conn.execute("SELECT COALESCE(SUM(cnt), 0) FROM log_counters").fetchone()
+        return int(row[0] or 0) if row else 0
     from metrics_cache import snapshot
     def _compute():
         row = conn.execute("SELECT COUNT(*) FROM logs").fetchone()
         return row[0] if row else 0
-    return snapshot('total_logs_count', 30, _compute)
+    return snapshot('total_logs_count', 60, _compute)
 
 
 def _build_log_filter_conditions(
@@ -892,12 +978,14 @@ def clear_all_logs() -> int:
     """Deletes all log entries from the database and returns deleted count."""
     conn = get_db_connection()
     with conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM logs")
-        count = cursor.fetchone()[0]
-        cursor.execute("DELETE FROM logs")
-        cursor.execute("DELETE FROM incidents")
-        cursor.execute("DELETE FROM analysis_cache")
+        count = get_total_logs_count_fast(conn)
+        for trg in ("trg_logs_cnt_ins", "trg_logs_cnt_del", "trg_logs_cnt_upd"):
+            conn.execute(f"DROP TRIGGER IF EXISTS {trg}")
+        conn.execute("DELETE FROM logs")
+        conn.execute("DELETE FROM log_counters")
+        conn.execute("DELETE FROM incidents")
+        conn.execute("DELETE FROM analysis_cache")
+        _install_log_counter_triggers(conn)
     from metrics_cache import invalidate
     invalidate()
     return count
@@ -935,38 +1023,51 @@ def get_dashboard_summary():
     now = time.time()
     conn = get_db_connection()
     recent = f"{RECEIPT_SQL} >= julianday('now', '-1 day')"
-    # Count the receipt range using its existing expression index; read full
-    # records only for warning/error levels, rather than every INFO/DEBUG row.
-    totals = dict(logs_24h=conn.execute(f'SELECT COUNT(*) FROM logs WHERE {recent}').fetchone()[0],
-                  errors_24h=0, error_only_24h=0, critical_24h=0, warnings_24h=0)
+    # Single covering-index range scan over the last 24h yields both count and minimum rowid bound.
+    min_id_row = conn.execute(f'SELECT MIN(id), COUNT(*) FROM logs WHERE {recent}').fetchone()
+    min_recent_id = min_id_row[0] if min_id_row else None
+    logs_24h = int(min_id_row[1] or 0) if min_id_row else 0
+    totals = dict(logs_24h=logs_24h, errors_24h=0, error_only_24h=0, critical_24h=0, warnings_24h=0)
     errors_by_host = {}
-    for row in conn.execute(f"""SELECT host,level,COUNT(*) AS n,SUM(app <> 'host-monitor') AS device_n FROM logs INDEXED BY idx_logs_level
-            WHERE level IN ('WARN','WARNING','ERROR','CRITICAL','EMERGENCY','ALERT') AND {recent}
-            GROUP BY host,level"""):
-        level, count = row['level'], row['n']
-        if level in ('WARN','WARNING'):
-            totals['warnings_24h'] += count
-        else:
-            totals['errors_24h'] += count
-            totals['error_only_24h' if level == 'ERROR' else 'critical_24h'] += count
-            errors_by_host[row['host']] = errors_by_host.get(row['host'], 0) + row['device_n']
-    # GROUP BY can count directly in the small covering host index. Previously
-    # app filtering and per-row date conversion forced a full history table read.
-    monitor_counts = {row['host']: row['n'] for row in conn.execute(
-        "SELECT host,COUNT(*) AS n FROM logs WHERE app='host-monitor' GROUP BY host")}
+    if min_recent_id is not None:
+        # Bounding id >= min_recent_id turns idx_logs_level into a 2-column (level, rowid) seek,
+        # never touching historical warnings/errors older than 24 hours.
+        for row in conn.execute(f"""SELECT host,level,COUNT(*) AS n,SUM(app <> 'host-monitor') AS device_n FROM logs INDEXED BY idx_logs_level
+                WHERE level IN ('WARN','WARNING','ERROR','CRITICAL','EMERGENCY','ALERT') AND id >= ? AND {recent}
+                GROUP BY host,level""", (min_recent_id,)):
+            level, count = row['level'], row['n']
+            if level in ('WARN','WARNING'):
+                totals['warnings_24h'] += count
+            else:
+                totals['errors_24h'] += count
+                totals['error_only_24h' if level == 'ERROR' else 'critical_24h'] += count
+                errors_by_host[row['host']] = errors_by_host.get(row['host'], 0) + row['device_n']
+
     hosts = {}
-    for row in conn.execute('SELECT host,COUNT(*) AS n FROM logs GROUP BY host'):
-        host = row['host']
-        count = row['n'] - monitor_counts.get(host, 0)
+    if get_setting("migration_log_counters_v1") == "done":
+        host_totals = {}
+        for row in conn.execute("SELECT host, is_monitor, cnt FROM log_counters WHERE cnt > 0"):
+            h = row["host"]
+            if not row["is_monitor"]:
+                host_totals[h] = host_totals.get(h, 0) + int(row["cnt"])
+        host_items = list(host_totals.items())
+    else:
+        # Fallback before background counter migration finishes on huge DBs: use skip-scan + bounded count
+        host_items = []
+        for h in get_distinct_hosts(conn):
+            c = conn.execute("SELECT COUNT(*) FROM (SELECT 1 FROM logs WHERE host=? AND app <> 'host-monitor' LIMIT 100001)", (h,)).fetchone()[0]
+            if c > 0:
+                host_items.append((h, c))
+
+    for host, count in host_items:
         if count <= 0:
             continue
-        # received_at is assigned at insertion. Use the latest stored entry,
-        # independent of the sending device's clock, with the existing host index.
         latest = conn.execute(f"""SELECT COALESCE(NULLIF(received_at,''),timestamp) AS last_message,
             CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity,
             {RECEIPT_SQL} >= julianday('now','-15 minutes') AS recent
             FROM logs WHERE host=? AND app <> 'host-monitor' ORDER BY id DESC LIMIT 1""", (host,)).fetchone()
-        hosts[host] = dict(host=host, log_count=count, errors_24h=errors_by_host.get(host,0), **dict(latest))
+        if latest is not None:
+            hosts[host] = dict(host=host, log_count=count, errors_24h=errors_by_host.get(host,0), **dict(latest))
     from resource_metrics import latest as latest_resources
     resources = latest_resources(conn)
     for host, sample in resources.items():
@@ -997,20 +1098,23 @@ def get_dashboard_summary():
         host["display_host"] = aliases.get(host["host"], host["host"])
     unassigned = [host for host in hosts.values() if host['source_ip'] is None]
     devices = sorted((host for host in hosts.values() if host['source_ip'] is not None), key=lambda h: (h['status'] != 'offline', -max(h['heartbeat_last_seen'] or 0, h.get('last_activity') or 0), h['host'].lower()))
-    def entries(extra='', prioritize=False):
+    def entries(extra='', prioritize=False, min_id=None):
+        if prioritize and min_id is None:
+            return []
+        id_clause = ' AND id >= ?' if min_id is not None else ''
+        id_params = (min_id,) if min_id is not None else ()
         query = f"""SELECT id,timestamp,host,app,level,facility,message,COALESCE(raw, message) AS raw,metadata
-            FROM logs WHERE NOT (app='resource-monitor' AND message='HEARTBEAT') {extra}"""
+            FROM logs WHERE NOT (app='resource-monitor' AND message='HEARTBEAT'){id_clause} {extra}"""
         if prioritize:
-            # Equality on level uses its existing index (including rowid order).
-            # Limit each level before ranking, instead of sorting a day's logs.
+            # 2-column (level, rowid) backwards range seek stopping at min_recent_id.
             rows = []
             ranks = {'EMERGENCY': 0, 'ALERT': 1, 'CRITICAL': 2, 'ERROR': 3, 'WARN': 4, 'WARNING': 4}
             for level in ranks:
-                rows.extend(conn.execute(query + ' AND level=? ORDER BY id DESC LIMIT 6', (level,)).fetchall())
+                rows.extend(conn.execute(query + ' AND level=? ORDER BY id DESC LIMIT 6', (*id_params, level)).fetchall())
             rows.sort(key=lambda row: (ranks[row['level']], -row['id']))
             rows = rows[:6]
         else:
-            rows = conn.execute(query + ' ORDER BY id DESC LIMIT 6').fetchall()
+            rows = conn.execute(query + ' ORDER BY id DESC LIMIT 6', id_params).fetchall()
         result = [dict(row) for row in rows]
         for entry in result:
             entry['display_host'] = aliases.get(entry['host'], entry['host'])
@@ -1021,7 +1125,7 @@ def get_dashboard_summary():
         recent_hosts=sum(bool(host['recent']) for host in devices),
         heartbeat_hosts=sum(host['heartbeat_last_seen'] is not None for host in devices),
         offline_hosts=sum(host['status']=='offline' for host in devices),
-        latest=entries(), attention=entries(f"AND {recent} AND level IN ('WARN','WARNING','ERROR','CRITICAL','EMERGENCY','ALERT')", prioritize=True))
+        latest=entries(), attention=entries(f"AND {recent}", prioritize=True, min_id=min_recent_id))
 
 
 def get_ingestion_metrics():

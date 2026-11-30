@@ -85,7 +85,7 @@
     el('incident-prev').addEventListener('click',()=>{page=Math.max(1,page-1);load(true);});
     el('incident-next').addEventListener('click',()=>{page++;load(true);});
     window.addEventListener('hashchange',()=>load(true));
-    window.addEventListener('rsyslog-tab-resumed',()=>load(true));
+    window.addEventListener('rsyslog-tab-resumed',(e)=>load(Boolean(e.detail?.wake)));
     load();
     setInterval(()=>{if(!document.hidden)load();},10000);
 })();

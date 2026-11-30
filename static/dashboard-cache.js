@@ -2,7 +2,7 @@
 (() => {
     const KEY = 'rsyslog-dashboard-v1';
     const MAX_BYTES = 512 * 1024;
-    const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+    const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
     const counts = ['known_hosts','recent_hosts','logs_24h','error_only_24h','critical_24h','warnings_24h','open_incidents','heartbeat_hosts','offline_hosts'];
     const number = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
     function valid(data) {

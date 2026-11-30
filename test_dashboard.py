@@ -466,6 +466,32 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(info['version'], '1.0.15')
             self.assertIn('Rev. 15', info['display'])
 
+    def test_dashboard_uses_o1_log_counters_and_rowid_bounded_24h_seeks(self):
+        conn = database.get_db_connection()
+        for i in range(10):
+            database.insert_log('192.0.2.99', 'sshd', 'WARN' if i % 3 == 0 else 'INFO', f'msg-{i}')
+        database.insert_log('192.0.2.99', 'host-monitor', 'INFO', 'internal')
+        self.assertEqual(database.get_total_logs_count_fast(conn), 11)
+
+        executed_sql = []
+        conn.set_trace_callback(executed_sql.append)
+        try:
+            summary = database.get_dashboard_summary()
+        finally:
+            conn.set_trace_callback(None)
+
+        self.assertEqual(summary['known_hosts'], 1)
+        self.assertEqual(summary['hosts'][0]['log_count'], 10)
+        self.assertEqual(summary['warnings_24h'], 4)
+        self.assertFalse(any('SELECT host,COUNT(*) AS n FROM logs GROUP BY host' in s for s in executed_sql))
+        self.assertFalse(any('SELECT COUNT(*) FROM logs' == s.strip() for s in executed_sql))
+
+        with conn:
+            conn.execute("UPDATE logs SET received_at='2000-01-01T00:00:00Z' WHERE message IN ('msg-0', 'msg-1')")
+        self.assertEqual(database.delete_logs_older_than(7), 2)
+        self.assertEqual(database.get_total_logs_count_fast(conn), 9)
+        self.assertEqual(database.get_dashboard_summary()['hosts'][0]['log_count'], 8)
+
 
 if __name__ == '__main__':
     unittest.main()

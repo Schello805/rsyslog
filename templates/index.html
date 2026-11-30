@@ -1321,6 +1321,7 @@
         let dashboardRequestStartedAt = 0;
         let dashboardRetryTimer = null;
         let lastDashboardSuccessAt = 0;
+        let lastSleepOrHideAt = 0;
         let lastDashboardData = null;
         function dashboardStorage() { try { return window.localStorage; } catch (_) { return null; } }
         function dashboardTime(data) { return new Date(data.measured_at * 1000).toLocaleString('de-DE'); }
@@ -1367,19 +1368,22 @@
             for (const id of ['overview-attention','overview-latest','overview-devices']) document.getElementById(id).replaceChildren();
             document.getElementById('dashboard-updated').textContent = 'Logs gelöscht · Überblick wird neu geladen …';
         }
-        async function fetchStats({ force = false } = {}) {
+        async function fetchStats({ force = false, wake = false } = {}) {
             if (document.hidden || !['overview', 'devices'].includes(activeWorkflow())) return;
-            const staleActive = dashboardRequestController && (Date.now() - dashboardRequestStartedAt > 22000);
+            const now = Date.now();
+            const staleActive = dashboardRequestController && (now - dashboardRequestStartedAt > 30000);
+            const preSleepActive = wake && dashboardRequestController && (dashboardRequestStartedAt <= lastSleepOrHideAt);
             if (dashboardRequestController) {
-                if (!force && !staleActive) return;
+                // Never abort a young, actively running post-wake request (e.g. on focus/pageshow).
+                if (!staleActive && !preSleepActive) return;
                 dashboardRequestController.abort();
                 dashboardRequestController = null;
             }
             if (dashboardRetryTimer) { clearTimeout(dashboardRetryTimer); dashboardRetryTimer = null; }
             const controller = new AbortController();
             dashboardRequestController = controller;
-            dashboardRequestStartedAt = Date.now();
-            const timer = setTimeout(() => controller.abort(), 20000);
+            dashboardRequestStartedAt = now;
+            const timer = setTimeout(() => controller.abort(), 30000);
             try {
                 const response = await fetch('/api/dashboard', {cache:'no-store', signal:controller.signal});
                 if (!response.ok) throw new Error('Dashboard konnte nicht geladen werden');
@@ -1870,18 +1874,18 @@
             if (key === 'logs') { fetchFilters(); fetchLogs(currentPage); }
         }
 
-        function refreshActiveView(force = false) {
+        function refreshActiveView(force = false, wake = false) {
             if (document.hidden) return;
             const key = activeWorkflow();
             ensureWebSocket();
             if (key === 'overview' || key === 'devices') {
                 restoreDashboard();
-                fetchStats({ force });
+                fetchStats({ force, wake });
             } else if (key === 'logs') {
                 fetchFilters();
-                fetchLogs(currentPage);
+                if (!logRequestController || wake) fetchLogs(currentPage);
             }
-            window.dispatchEvent(new CustomEvent('rsyslog-tab-resumed', { detail: { force } }));
+            window.dispatchEvent(new CustomEvent('rsyslog-tab-resumed', { detail: { force, wake } }));
         }
         window.addEventListener('rsyslog-host-removed', event => {
             const host = event.detail.host;
@@ -1961,21 +1965,26 @@
                 fetchStats();
             }, 10000);
             setInterval(fetchFilters, 60000);
-            const resumeView = () => {
+            const resumeView = (wake = false) => {
                 if (document.hidden) return;
                 loadVersionInfo();
-                refreshActiveView(true);
+                refreshActiveView(true, wake);
             };
             document.addEventListener('visibilitychange', () => {
-                if (!document.hidden) resumeView();
+                if (document.hidden) {
+                    lastSleepOrHideAt = Date.now();
+                } else {
+                    resumeView(true);
+                }
             });
-            document.addEventListener('resume', resumeView);
+            document.addEventListener('freeze', () => { lastSleepOrHideAt = Date.now(); });
+            document.addEventListener('resume', () => resumeView(true));
             window.addEventListener('pageshow', (event) => {
-                if (event.persisted || !lastDashboardData) resumeView();
+                if (event.persisted) resumeView(true);
             });
-            window.addEventListener('online', resumeView);
+            window.addEventListener('online', () => resumeView(true));
             window.addEventListener('focus', () => {
-                if (Date.now() - lastDashboardSuccessAt > 10000 || !lastDashboardData) resumeView();
+                if (Date.now() - lastDashboardSuccessAt > 10000 && !dashboardRequestController) resumeView(false);
             });
             setInterval(() => {
                 if (logRequestController || !pendingLogRefresh || document.hidden || !isLiveStreamActive || location.hash !== '#logs') return;

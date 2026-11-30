@@ -37,6 +37,7 @@ async def maintenance():
         except Exception:
             logger.exception('Size cleanup failed')
         try:
+            await asyncio.to_thread(database.ensure_log_counters)
             from analysis_cache import cleanup as cleanup_analyses
             await asyncio.to_thread(lambda: cleanup_analyses(database.get_db_connection()))
             from storage_policy import trim_database, status
