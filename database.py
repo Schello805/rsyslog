@@ -242,6 +242,8 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_app ON logs(app)")
 
         conn.execute("CREATE TABLE IF NOT EXISTS resource_samples(host TEXT PRIMARY KEY, sampled_at REAL NOT NULL, payload TEXT NOT NULL)")
+        from resource_metrics import init_history_table
+        init_history_table(conn)
         conn.execute("CREATE TABLE IF NOT EXISTS monitored_hosts (host TEXT PRIMARY KEY, last_seen REAL NOT NULL, offline INTEGER NOT NULL DEFAULT 0)")
 
         conn.execute("CREATE TABLE IF NOT EXISTS host_aliases (host TEXT PRIMARY KEY, name TEXT NOT NULL)")
@@ -870,6 +872,53 @@ def _build_log_filter_conditions(
     return conditions, params
 
 
+def _resolve_receipt_id_bounds(
+    conn: sqlite3.Connection,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    hours: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[int], bool]:
+    """Resolves exact [min_id, max_id] bounds from covering index idx_logs_receipt_time without heap reads."""
+    time_conds: List[str] = []
+    time_params: List[Any] = []
+    if since and since.strip():
+        time_conds.append(f"{RECEIPT_SQL} >= julianday(?)")
+        time_params.append(since.strip())
+    if until and until.strip():
+        time_conds.append(f"{RECEIPT_SQL} <= julianday(?)")
+        time_params.append(until.strip())
+    if hours is not None and not (since and since.strip()) and not (until and until.strip()):
+        time_conds.append(f"{RECEIPT_SQL} >= julianday('now', ?)")
+        time_params.append(f"-{int(hours)} hours")
+    if not time_conds:
+        return None, None, False
+    row = conn.execute(
+        f"SELECT MIN(id), MAX(id) FROM logs WHERE {' AND '.join(time_conds)}",
+        time_params,
+    ).fetchone()
+    if not row or row[0] is None or row[1] is None:
+        return None, None, True
+    return int(row[0]), int(row[1]), False
+
+
+def _expand_level_filter(level: Optional[str], warning_only: bool) -> Optional[List[str]]:
+    levels: Optional[set] = None
+    if warning_only:
+        levels = {'WARN', 'WARNING', 'ERROR', 'CRITICAL', 'ALERT', 'EMERGENCY'}
+    if level and level.strip() and level.upper() != "ALL":
+        lvl = level.strip().upper()
+        if lvl == "ERROR_CRITICAL":
+            picked = {'ERROR', 'CRITICAL', 'EMERGENCY', 'ALERT'}
+        elif lvl == "CRITICAL_ALL":
+            picked = {'CRITICAL', 'EMERGENCY', 'ALERT'}
+        elif lvl in ("WARN", "WARNING"):
+            picked = {'WARN', 'WARNING'}
+        else:
+            picked = {lvl}
+        levels = picked if levels is None else (levels & picked)
+    return sorted(levels) if levels is not None else None
+
+
 def get_logs(
     page: int = 1,
     per_page: int = 50,
@@ -891,6 +940,21 @@ def get_logs(
     Returns (records, total_matching_records).
     """
     conn = get_db_connection()
+    sort_columns = {
+        'received': 'id',  # Indexed insertion order, independent of device clocks.
+        'timestamp': 'COALESCE(julianday(timestamp), julianday(received_at))',
+        'level': "CASE level WHEN 'DEBUG' THEN 0 WHEN 'INFO' THEN 1 WHEN 'NOTICE' THEN 2 WHEN 'WARN' THEN 3 WHEN 'WARNING' THEN 3 WHEN 'ERROR' THEN 4 WHEN 'CRITICAL' THEN 5 WHEN 'ALERT' THEN 6 WHEN 'EMERGENCY' THEN 7 ELSE -1 END",
+        'host': 'COALESCE((SELECT name FROM host_aliases WHERE host_aliases.host=logs.host),host) COLLATE NOCASE',
+        'app': 'app COLLATE NOCASE',
+        'message': 'message COLLATE NOCASE',
+    }
+    if sort_by not in sort_columns or sort_order not in ('asc', 'desc'):
+        raise ValueError('Unsupported log sorting')
+
+    min_id, max_id, window_empty = _resolve_receipt_id_bounds(conn, since=since, until=until, hours=hours)
+    if window_empty:
+        return [], 0
+
     conditions, params = _build_log_filter_conditions(
         level=level,
         host=host,
@@ -903,36 +967,73 @@ def get_logs(
         warning_only=warning_only,
         exclude_levels=exclude_levels,
     )
+    if min_id is not None:
+        conditions.insert(0, "id >= ?")
+        params.insert(0, min_id)
+    if max_id is not None:
+        conditions.insert(1 if min_id is not None else 0, "id <= ?")
+        params.insert(1 if min_id is not None else 0, max_id)
 
-    where_clause = ""
-    if conditions:
-        where_clause = "WHERE " + " AND ".join(conditions)
-
-    sort_columns = {
-        'received': 'id',  # Indexed insertion order, independent of device clocks.
-        'timestamp': 'COALESCE(julianday(timestamp), julianday(received_at))',
-        'level': "CASE level WHEN 'DEBUG' THEN 0 WHEN 'INFO' THEN 1 WHEN 'NOTICE' THEN 2 WHEN 'WARN' THEN 3 WHEN 'WARNING' THEN 3 WHEN 'ERROR' THEN 4 WHEN 'CRITICAL' THEN 5 WHEN 'ALERT' THEN 6 WHEN 'EMERGENCY' THEN 7 ELSE -1 END",
-        'host': 'COALESCE((SELECT name FROM host_aliases WHERE host_aliases.host=logs.host),host) COLLATE NOCASE',
-        'app': 'app COLLATE NOCASE',
-        'message': 'message COLLATE NOCASE',
-    }
-    if sort_by not in sort_columns or sort_order not in ('asc', 'desc'):
-        raise ValueError('Unsupported log sorting')
+    where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     order_expression = sort_columns[sort_by]
     direction = sort_order.upper()
-
-    # 1. Paginated data query first
     offset = max(0, (page - 1) * per_page)
-    data_sql = f"""
-        SELECT id, timestamp, host, app, level, facility, message, COALESCE(raw, message) AS raw, metadata
-        FROM logs
-        {where_clause}
-        ORDER BY {order_expression} {direction}, id {direction}
-        LIMIT ? OFFSET ?
-    """
-    cursor = conn.cursor()
-    cursor.execute(data_sql, params + [per_page, offset])
-    rows = cursor.fetchall()
+
+    # Fast zero-temp-B-tree path for multi-level filters sorted by id (e.g. WARN, ERROR_CRITICAL, CRITICAL_ALL)
+    target_levels = _expand_level_filter(level, warning_only)
+    has_single_host = bool(host and host.strip() and host.upper() != "ALL")
+    has_single_app = bool(app and app.strip() and app.upper() != "ALL")
+    if (
+        sort_by == 'received'
+        and target_levels
+        and len(target_levels) > 1
+        and not has_single_host
+        and not has_single_app
+        and offset + per_page <= 1000
+    ):
+        base_conds, base_params = _build_log_filter_conditions(
+            level=None,
+            host=host,
+            app=app,
+            search=search,
+            hours=hours,
+            since=since,
+            until=until,
+            exclude_hosts=exclude_hosts,
+            warning_only=False,
+            exclude_levels=exclude_levels,
+        )
+        if min_id is not None:
+            base_conds.insert(0, "id >= ?")
+            base_params.insert(0, min_id)
+        if max_id is not None:
+            base_conds.insert(1 if min_id is not None else 0, "id <= ?")
+            base_params.insert(1 if min_id is not None else 0, max_id)
+        merged_rows = []
+        fetch_n = offset + per_page
+        for single_lvl in target_levels:
+            lvl_where = "WHERE " + " AND ".join([*base_conds, "level = ?"])
+            lvl_sql = f"""
+                SELECT id, timestamp, host, app, level, facility, message, COALESCE(raw, message) AS raw, metadata
+                FROM logs
+                {lvl_where}
+                ORDER BY id {direction}
+                LIMIT ?
+            """
+            merged_rows.extend(conn.execute(lvl_sql, [*base_params, single_lvl, fetch_n]).fetchall())
+        merged_rows.sort(key=lambda r: r['id'], reverse=(direction == 'DESC'))
+        rows = merged_rows[offset:offset + per_page]
+    else:
+        data_sql = f"""
+            SELECT id, timestamp, host, app, level, facility, message, COALESCE(raw, message) AS raw, metadata
+            FROM logs
+            {where_clause}
+            ORDER BY {order_expression} {direction}, id {direction}
+            LIMIT ? OFFSET ?
+        """
+        cursor = conn.cursor()
+        cursor.execute(data_sql, params + [per_page, offset])
+        rows = cursor.fetchall()
 
     logs = [dict(row) for row in rows]
     aliases = get_host_aliases()
@@ -943,17 +1044,55 @@ def get_logs(
         except (ValueError, TypeError):
             log['metadata'] = {}
 
-    # 2. Total count determination (bounded to avoid full multi-million table scans on LIKE searches)
-    count_cap = 50000
+    # 2. Fast bounded total count determination (never scans 10 GB of cold heap pages)
+    count_cap = 10000
+    excluded_clean = list(dict.fromkeys(item.strip() for item in (exclude_hosts or []) if item.strip()))
+    has_other_filters = bool(
+        warning_only
+        or (level and level.strip() and level.upper() != "ALL")
+        or (app and app.strip() and app.upper() != "ALL")
+        or (search and search.strip())
+        or (exclude_levels and any(item and item.strip() for item in exclude_levels))
+        or min_id is not None
+        or max_id is not None
+    )
     if not where_clause:
         total_count = get_total_logs_count_fast(conn)
     elif page == 1 and len(logs) < per_page:
         total_count = len(logs)
+    elif not has_other_filters and get_setting("migration_log_counters_v1") == "done":
+        # O(1) exact count from 80-row log_counters table when only host / exclude_hosts are set
+        if has_single_host and host.strip() not in excluded_clean:
+            row = conn.execute("SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host = ?", (host.strip(),)).fetchone()
+            total_count = int(row[0] or 0) if row else 0
+        elif has_single_host:
+            total_count = 0
+        elif excluded_clean:
+            ph = ",".join("?" for _ in excluded_clean)
+            row = conn.execute(f"SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host NOT IN ({ph})", excluded_clean).fetchone()
+            total_count = int(row[0] or 0) if row else 0
+        else:
+            total_count = get_total_logs_count_fast(conn)
     else:
         cache_key = f"count:{where_clause}:{tuple(params)}"
         from metrics_cache import snapshot
-        count_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs {where_clause} LIMIT {count_cap + 1})"
-        total_count = snapshot(cache_key, 20, lambda: conn.execute(count_sql, params).fetchone()[0])
+
+        def _bounded_count() -> int:
+            count_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs {where_clause} ORDER BY id DESC LIMIT {count_cap + 1})"
+            steps = 0
+            def _guard():
+                nonlocal steps
+                steps += 1
+                return 1 if steps > 25 else 0
+            conn.set_progress_handler(_guard, 20000)
+            try:
+                return conn.execute(count_sql, params).fetchone()[0]
+            except sqlite3.OperationalError:
+                return count_cap + 1
+            finally:
+                conn.set_progress_handler(None, 0)
+
+        total_count = snapshot(cache_key, 30, _bounded_count)
 
     return logs, total_count
 
@@ -969,20 +1108,8 @@ def get_log_histogram(
     """Returns 24 hourly log volume buckets by severity over the last 24 hours."""
     from datetime import datetime, timezone, timedelta
     conn = get_db_connection()
-    conditions, params = _build_log_filter_conditions(
-        level=level,
-        host=host,
-        app=app,
-        search=search,
-        exclude_hosts=exclude_hosts,
-        exclude_levels=exclude_levels,
-    )
     now_dt = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
     start_dt = now_dt - timedelta(hours=24)
-    conditions.insert(0, f"{RECEIPT_SQL} >= julianday(?)")
-    params.insert(0, start_dt.isoformat())
-    conditions.insert(1, "NOT (app='resource-monitor' AND message='HEARTBEAT')")
-    where_sql = "WHERE " + " AND ".join(conditions)
 
     buckets = []
     bucket_map = {}
@@ -1001,6 +1128,101 @@ def get_log_histogram(
         }
         buckets.append(entry)
         bucket_map[idx] = entry
+
+    min_24h_id, max_24h_id, empty_24h = _resolve_receipt_id_bounds(conn, since=start_dt.isoformat())
+    if empty_24h or min_24h_id is None:
+        return buckets
+
+    has_host = bool(host and host.strip() and host.upper() != "ALL")
+    has_app = bool(app and app.strip() and app.upper() != "ALL")
+    has_search = bool(search and search.strip())
+    has_ex_hosts = bool(exclude_hosts and any(h and h.strip() for h in exclude_hosts))
+
+    # Ultra-fast zero-heap covering-index path when no host/app/text filter requires heap inspection
+    if not has_host and not has_app and not has_search and not has_ex_hosts:
+        allowed_levels = _expand_level_filter(level, False)
+        excluded_set = set()
+        if exclude_levels:
+            for el in exclude_levels:
+                if not el or not el.strip():
+                    continue
+                eu = el.strip().upper()
+                if eu in ('WARN', 'WARNING'):
+                    excluded_set.update(['WARN', 'WARNING'])
+                elif eu in ('CRITICAL', 'CRITICAL_ALL'):
+                    excluded_set.update(['CRITICAL', 'ALERT', 'EMERGENCY'])
+                elif eu == 'ERROR_CRITICAL':
+                    excluded_set.update(['ERROR', 'CRITICAL', 'ALERT', 'EMERGENCY'])
+                else:
+                    excluded_set.add(eu)
+
+        # Resolve hourly rowid boundaries via 25 instant seeks on covering index idx_logs_receipt_time
+        bounds: List[Optional[int]] = []
+        for idx in range(25):
+            t_iso = (start_dt + timedelta(hours=idx)).isoformat()
+            r = conn.execute(f"SELECT MIN(id) FROM logs WHERE {RECEIPT_SQL} >= julianday(?)", (t_iso,)).fetchone()
+            bounds.append(int(r[0]) if r and r[0] is not None else None)
+
+        max_plus_one = int(max_24h_id) + 1
+        # Monotonize bounds right-to-left so empty hours collapse cleanly to [next_bound, next_bound)
+        nxt = max_plus_one
+        resolved_bounds = [max_plus_one] * 25
+        for idx in range(24, -1, -1):
+            if bounds[idx] is not None and bounds[idx] < nxt:
+                nxt = bounds[idx]
+            resolved_bounds[idx] = nxt
+
+        level_groups = {
+            "critical": ["CRITICAL", "ALERT", "EMERGENCY"],
+            "error": ["ERROR"],
+            "warn": ["WARN", "WARNING"],
+            "info": ["INFO", "NOTICE", "DEBUG"],
+        }
+        for idx in range(24):
+            lo, hi = resolved_bounds[idx], resolved_bounds[idx + 1]
+            if lo >= hi:
+                continue
+            target = bucket_map[idx]
+            # Subtract resource-monitor heartbeats (which are stored at INFO) using covering index idx_logs_app
+            hb_approx = 0
+            if "INFO" not in excluded_set and (allowed_levels is None or "INFO" in allowed_levels):
+                hb_row = conn.execute(
+                    "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_app WHERE app = 'resource-monitor' AND id >= ? AND id < ? AND message = 'HEARTBEAT'",
+                    (lo, hi),
+                ).fetchone()
+                hb_approx = int(hb_row[0] or 0) if hb_row else 0
+            for grp_key, lvls in level_groups.items():
+                grp_sum = 0
+                for lv in lvls:
+                    if lv in excluded_set:
+                        continue
+                    if allowed_levels is not None and lv not in allowed_levels:
+                        continue
+                    c_row = conn.execute(
+                        "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_level WHERE level = ? AND id >= ? AND id < ?",
+                        (lv, lo, hi),
+                    ).fetchone()
+                    grp_sum += int(c_row[0] or 0) if c_row else 0
+                if grp_key == "info":
+                    grp_sum = max(0, grp_sum - hb_approx)
+                target[grp_key] = grp_sum
+                target["total"] += grp_sum
+        return buckets
+
+    conditions, params = _build_log_filter_conditions(
+        level=level,
+        host=host,
+        app=app,
+        search=search,
+        exclude_hosts=exclude_hosts,
+        exclude_levels=exclude_levels,
+    )
+    conditions.insert(0, "id >= ?")
+    params.insert(0, min_24h_id)
+    conditions.insert(1, f"{RECEIPT_SQL} >= julianday(?)")
+    params.insert(1, start_dt.isoformat())
+    conditions.insert(2, "NOT (app='resource-monitor' AND message='HEARTBEAT')")
+    where_sql = "WHERE " + " AND ".join(conditions)
 
     sql = f"""
         SELECT
@@ -1279,11 +1501,15 @@ def get_dashboard_summary():
         ).fetchall()
     ]
     req_approval = str(get_setting("require_host_approval", "false")).lower() in ("true", "1", "yes", "on")
+    from fleet_insights import get_lifecycle_summary
+    from metrics_cache import snapshot as _snap
+    lifecycle = _snap("lifecycle_events", 30, lambda: get_lifecycle_summary(conn, aliases, hours=24, limit=12))
     return dict(**totals, open_incidents=open_count(), hosts=devices, unassigned_hosts=unassigned, known_hosts=len(devices),
         recent_hosts=sum(bool(host['recent']) for host in devices),
         heartbeat_hosts=sum(host['heartbeat_last_seen'] is not None for host in devices),
         offline_hosts=sum(host['status']=='offline' for host in devices),
         pending_hosts=pending_hosts, rejected_hosts=rejected_hosts, require_host_approval=req_approval,
+        lifecycle=lifecycle,
         latest=entries(), attention=entries(f"AND {recent}", prioritize=True, min_id=min_recent_id))
 
 

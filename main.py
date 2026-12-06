@@ -295,7 +295,7 @@ async def api_get_logs(
     return {
         "logs": logs,
         "total": total,
-        "total_capped": total > 50000,
+        "total_capped": total > 10000,
         "page": page,
         "per_page": per_page,
     }
@@ -315,7 +315,7 @@ async def api_get_logs_histogram(
     buckets = await asyncio.to_thread(
         snapshot,
         cache_key,
-        10,
+        30,
         lambda: get_log_histogram(
             level=level,
             host=host,

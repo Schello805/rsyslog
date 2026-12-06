@@ -87,7 +87,7 @@ def remove_hosts(host_list: List[str]) -> int:
 
     with conn:
         deleted_logs += conn.execute(f'DELETE FROM logs WHERE host IN ({placeholders})', unique_hosts).rowcount
-        for table in ('monitored_hosts', 'host_aliases', 'incidents', 'rule_notifications', 'resource_samples', 'host_approvals'):
+        for table in ('monitored_hosts', 'host_aliases', 'incidents', 'rule_notifications', 'resource_samples', 'resource_history', 'host_approvals'):
             conn.execute(f'DELETE FROM {table} WHERE host IN ({placeholders})', unique_hosts)
         conn.execute(f'DELETE FROM source_dns WHERE ip IN ({placeholders})', unique_hosts)
         conn.execute('DELETE FROM analysis_cache')
@@ -293,7 +293,24 @@ def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict
                 except (ValueError, TypeError):
                     pass
             conn.execute('DELETE FROM analysis_cache')
-            for tbl in ('monitored_hosts', 'host_aliases', 'resource_samples', 'rule_notifications', 'host_approvals'):
+            from resource_metrics import init_history_table
+            init_history_table(conn)
+            conn.execute(
+                """
+                INSERT INTO resource_history(host, bucket_hour, cpu_sum, cpu_max, ram_sum, ram_max, disk_max, samples)
+                SELECT ?, bucket_hour, cpu_sum, cpu_max, ram_sum, ram_max, disk_max, samples
+                FROM resource_history WHERE host=?
+                ON CONFLICT(host, bucket_hour) DO UPDATE SET
+                    cpu_sum = resource_history.cpu_sum + excluded.cpu_sum,
+                    cpu_max = MAX(resource_history.cpu_max, excluded.cpu_max),
+                    ram_sum = resource_history.ram_sum + excluded.ram_sum,
+                    ram_max = MAX(resource_history.ram_max, excluded.ram_max),
+                    disk_max = MAX(resource_history.disk_max, excluded.disk_max),
+                    samples = resource_history.samples + excluded.samples
+                """,
+                (host, old_host),
+            )
+            for tbl in ('monitored_hosts', 'host_aliases', 'resource_samples', 'resource_history', 'rule_notifications', 'host_approvals'):
                 conn.execute(f'DELETE FROM {tbl} WHERE host=?', (old_host,))
             conn.execute('DELETE FROM source_dns WHERE ip=?', (old_host,))
 
@@ -369,3 +386,13 @@ async def api_unblock_host(body: HostDecisionPayload, request: Request):
     _same_origin_check(request)
     host = address(body.host.strip())
     return await asyncio.to_thread(set_host_approval_status_sync, host, 'unblock')
+
+
+@router.get('/history')
+async def api_host_history(host: str = Query(..., max_length=255), days: int = Query(14, ge=1, le=30)):
+    host = address(host.strip())
+    def _load():
+        from resource_metrics import get_host_history
+        return get_host_history(database.get_db_connection(), host, days)
+    points = await asyncio.to_thread(_load)
+    return {'host': host, 'days': days, 'points': points}

@@ -79,6 +79,91 @@ def transition(previous, value, threshold, now, duration, repeat):
     return state, event
 
 
+def collect_host_telemetry(state, now):
+    """Collect lightweight OS, uptime, reboot, failed systemd units, Docker health, and hourly APT update status."""
+    extra = {}
+    try:
+        extra['uptime_seconds'] = int(float(Path('/proc/uptime').read_text().split()[0]))
+    except Exception:
+        pass
+    try:
+        os_rel = Path('/etc/os-release')
+        if os_rel.exists():
+            for line in os_rel.read_text().splitlines():
+                if line.startswith('PRETTY_NAME='):
+                    extra['os'] = line.split('=', 1)[1].strip().strip('"')[:80]
+                    break
+        extra['kernel'] = os.uname().release[:80]
+    except Exception:
+        pass
+    try:
+        extra['reboot_required'] = Path('/var/run/reboot-required').exists()
+    except Exception:
+        pass
+    try:
+        if shutil.which('systemctl'):
+            res = subprocess.run(
+                ['systemctl', 'list-units', '--state=failed', '--no-legend', '--plain', '--no-pager'],
+                text=True, capture_output=True, timeout=3, check=False,
+            )
+            if res.returncode == 0:
+                units = []
+                for line in res.stdout.splitlines():
+                    parts = line.strip().split()
+                    if parts and parts[0].endswith(('.service', '.socket', '.timer', '.mount', '.target')):
+                        units.append(parts[0][:80])
+                extra['failed_units'] = {'count': len(units), 'units': units[:5]}
+    except Exception:
+        pass
+    try:
+        if shutil.which('docker') and Path('/var/run/docker.sock').exists():
+            res = subprocess.run(
+                ['docker', 'ps', '-a', '--format', '{{.Names}}\t{{.State}}\t{{.Status}}'],
+                text=True, capture_output=True, timeout=3, check=False,
+            )
+            if res.returncode == 0:
+                running = 0
+                problems = []
+                for line in res.stdout.splitlines():
+                    cols = line.split('\t')
+                    if len(cols) < 3:
+                        continue
+                    cname, cstate, cstatus = cols[0].strip(), cols[1].strip().lower(), cols[2].strip()
+                    if cstate == 'running':
+                        running += 1
+                    if cstate in ('restarting', 'dead') or '(unhealthy)' in cstatus.lower():
+                        problems.append(f'{cname} ({cstate})'[:80])
+                extra['docker'] = {'running': running, 'problem_count': len(problems), 'problems': problems[:5]}
+    except Exception:
+        pass
+    try:
+        apt_cached = state.get('_apt_cache')
+        apt_ts = float(state.get('_apt_checked_at', 0))
+        if shutil.which('apt-get') and (not isinstance(apt_cached, dict) or now - apt_ts >= 3600):
+            env = dict(os.environ, LC_ALL='C')
+            res = subprocess.run(
+                ['apt-get', '-s', '-o', 'Debug::NoLocking=true', 'upgrade'],
+                text=True, capture_output=True, timeout=15, check=False, env=env,
+            )
+            if res.returncode == 0:
+                upd = 0
+                sec = 0
+                for line in res.stdout.splitlines():
+                    if line.startswith('Inst '):
+                        upd += 1
+                        if 'security' in line.lower():
+                            sec += 1
+                apt_cached = {'updates': upd, 'security_updates': sec}
+                state['_apt_cache'] = apt_cached
+                state['_apt_checked_at'] = now
+        if isinstance(apt_cached, dict):
+            extra['updates'] = int(apt_cached.get('updates', 0))
+            extra['security_updates'] = int(apt_cached.get('security_updates', 0))
+    except Exception:
+        pass
+    return extra
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', help='JSON configuration file')
@@ -149,6 +234,7 @@ def main():
     if not args.dry_run:
         sample = {'cpu': round(min(100, max(0, cpu)), 1), 'ram': round(min(100, max(0, ram)), 1),
                   'disks': {name[5:]: round(value, 1) for name, value, _, _ in checks if name.startswith('Disk ')}}
+        sample.update(collect_host_telemetry(state, now))
         subprocess.run(['logger', '-p', 'user.info', '-t', 'resource-monitor', '--',
                         'METRICS ' + json.dumps(sample, separators=(',', ':'))], check=True)
         subprocess.run(['logger', '-p', 'user.info', '-t', 'resource-monitor', '--', 'HEARTBEAT'], check=True)

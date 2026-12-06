@@ -13,11 +13,16 @@ while (($#)); do
 done
 command -v systemctl >/dev/null
 [[ -d /run/systemd/system ]] || { echo 'systemd muss im Gast laufen.' >&2; exit 1; }
-apt-get update
 if ((forward_only)); then
-    apt-get install -y rsyslog util-linux
+    if ! command -v rsyslogd >/dev/null || ! command -v logger >/dev/null; then
+        apt-get update
+        apt-get install -y rsyslog util-linux
+    fi
 else
-    apt-get install -y python3 rsyslog curl util-linux
+    if ! command -v python3 >/dev/null || ! command -v rsyslogd >/dev/null || ! command -v curl >/dev/null || ! command -v logger >/dev/null; then
+        apt-get update
+        apt-get install -y python3 rsyslog curl util-linux
+    fi
 fi
 # Noninteractive inputs are supplied by the PVE host through environment variables.
 ask() {

@@ -104,8 +104,11 @@ def main():
                     results.append((label, 'ÜBERSPRUNGEN', 'nur Debian/Ubuntu-VMs unterstützt'))
                     continue
             else:
-                run(['pct', 'exec', str(vmid), '--', 'sh', '-c',
-                     'command -v apt-get >/dev/null && test -d /run/systemd/system'])
+                guest_ips = run(['pct', 'exec', str(vmid), '--', 'sh', '-c',
+                                 'command -v apt-get >/dev/null && test -d /run/systemd/system && { hostname -I 2>/dev/null || true; }'])
+                if args.server in guest_ips.split():
+                    results.append((label, 'ÜBERSPRUNGEN', 'ist der Ziel-Syslog-Server selbst'))
+                    continue
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
             results.append((label, 'ÜBERSPRUNGEN', f'Voraussetzungen fehlen / Guest Agent nicht erreichbar: {error}'))
             continue
@@ -129,8 +132,8 @@ def main():
     print('\nErgebnis:')
     for label, status, detail in results:
         print(f'{status}: {label}: {detail}')
-    # Skips must also be visible to unattended callers as incomplete installation.
-    return int(any(status in ('FEHLER', 'ÜBERSPRUNGEN') and detail != 'nicht ausgewählt'
+    # Skips must also be visible to unattended callers as incomplete installation (except explicit exclusions or self).
+    return int(any(status in ('FEHLER', 'ÜBERSPRUNGEN') and detail not in ('nicht ausgewählt', 'ist der Ziel-Syslog-Server selbst')
                    for _, status, detail in results))
 
 
