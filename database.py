@@ -48,12 +48,59 @@ def close_db_connection() -> None:
 _settings_lock = threading.RLock()
 _settings_cache: Dict[str, Dict[str, str]] = {}
 _parsed_rules_cache: Dict[str, List[Dict[str, Any]]] = {}
+_approval_cache: Dict[str, Dict[str, str]] = {}
+_pending_touch_ts: Dict[Tuple[str, str], float] = {}
 
 
 def invalidate_settings_cache() -> None:
     """Clears cached settings for the active database."""
     with _settings_lock:
         _settings_cache.pop(str(config.DATABASE_PATH), None)
+
+
+def approve_all_existing_hosts(conn: Optional[sqlite3.Connection] = None) -> int:
+    """Marks all currently stored device source IPs as approved so enabling approval never locks out active hosts."""
+    import time as _time
+    if conn is None:
+        conn = get_db_connection()
+    now_ts = _time.time()
+    known_ips = set()
+    for h in get_distinct_hosts(conn):
+        if is_source_ip(h):
+            known_ips.add(h)
+    for tbl in ('monitored_hosts', 'resource_samples', 'host_aliases'):
+        for row in conn.execute(f"SELECT host FROM {tbl}"):
+            if is_source_ip(row['host']):
+                known_ips.add(row['host'])
+    if known_ips:
+        conn.executemany(
+            "INSERT INTO host_approvals(host, status, first_seen, last_seen, seen_count) "
+            "VALUES(?, 'approved', ?, ?, 1) ON CONFLICT(host) DO UPDATE SET "
+            "status = CASE WHEN host_approvals.status = 'rejected' THEN 'rejected' ELSE 'approved' END",
+            [(ip, now_ts, now_ts) for ip in sorted(known_ips)],
+        )
+    return len(known_ips)
+
+
+def invalidate_approval_cache() -> None:
+    """Clears cached host approval states for the active database."""
+    with _settings_lock:
+        _approval_cache.pop(str(config.DATABASE_PATH), None)
+        _pending_touch_ts.clear()
+
+
+def _approval_map() -> Dict[str, str]:
+    db_key = str(config.DATABASE_PATH)
+    with _settings_lock:
+        cached = _approval_cache.get(db_key)
+        if cached is not None:
+            return dict(cached)
+    conn = get_db_connection()
+    rows = conn.execute("SELECT host, status FROM host_approvals").fetchall()
+    mapping = {row["host"]: row["status"] for row in rows}
+    with _settings_lock:
+        _approval_cache[db_key] = dict(mapping)
+    return mapping
 
 
 def _raw_settings_map() -> Dict[str, str]:
@@ -157,6 +204,7 @@ def ensure_log_counters() -> None:
 def init_db() -> None:
     """Creates tables and indices if they do not exist."""
     invalidate_settings_cache()
+    invalidate_approval_cache()
     conn = get_db_connection()
     try:
         if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
@@ -197,6 +245,20 @@ def init_db() -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS monitored_hosts (host TEXT PRIMARY KEY, last_seen REAL NOT NULL, offline INTEGER NOT NULL DEFAULT 0)")
 
         conn.execute("CREATE TABLE IF NOT EXISTS host_aliases (host TEXT PRIMARY KEY, name TEXT NOT NULL)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS host_approvals (
+                host TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                reported_host TEXT NOT NULL DEFAULT '',
+                sample_app TEXT NOT NULL DEFAULT '',
+                sample_message TEXT NOT NULL DEFAULT '',
+                first_seen REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                seen_count INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
 
         conn.execute("CREATE TABLE IF NOT EXISTS rule_notifications (rule_id TEXT, host TEXT, app TEXT, channel TEXT, last_sent REAL NOT NULL, PRIMARY KEY(rule_id,host,app,channel))")
 
@@ -228,6 +290,18 @@ def init_db() -> None:
             conn.execute("INSERT INTO settings(key,value) VALUES('migration_quiet_availability_v1','done')")
     from analysis_cache import initialize as initialize_cache
     initialize_cache(conn)
+    if not conn.execute("SELECT 1 FROM settings WHERE key='migration_host_approvals_v1'").fetchone():
+        with conn:
+            approved_existing = approve_all_existing_hosts(conn)
+            if approved_existing > 0:
+                # Automatically enable approval protection on existing installations with active devices
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES('require_host_approval', 'true') "
+                    "ON CONFLICT(key) DO NOTHING"
+                )
+            conn.execute("INSERT INTO settings(key, value) VALUES('migration_host_approvals_v1', 'done')")
+        invalidate_settings_cache()
+        invalidate_approval_cache()
 
 
 def remember_source_dns(ip, name):
@@ -339,9 +413,10 @@ def get_all_settings() -> Dict[str, Any]:
         "alert_ignore_hosts": db_settings.get("alert_ignore_hosts", ""),
         "dns_servers": db_settings.get("dns_servers", ""),
         "dns_search_domain": db_settings.get("dns_search_domain", ""),
-        # Retention
+        # Retention & Host Gatekeeper
         "retention_days": as_int(db_settings.get("retention_days"), 0),
         "discard_debug": as_bool(db_settings.get("discard_debug"), True),
+        "require_host_approval": as_bool(db_settings.get("require_host_approval"), False),
         "max_database_mb": max(0, as_int(db_settings.get("max_database_mb"), 0)),
     }
 
@@ -382,7 +457,11 @@ def save_all_settings(settings: Dict[str, Any]) -> None:
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (str(k), str(v)),
             )
+        if 'require_host_approval' in settings and str(settings['require_host_approval']).lower() in ('true', '1', 'yes', 'on'):
+            approve_all_existing_hosts(conn)
     invalidate_settings_cache()
+    if 'require_host_approval' in settings:
+        invalidate_approval_cache()
 
     if {'dns_servers','dns_search_domain'} & settings.keys():
         from host_resolution import reset_dns_cache
@@ -486,6 +565,45 @@ def insert_log(
         from availability_policy import is_availability_notice
         if is_availability_notice(app, message, metadata):
             return None
+        # Check host approval / blocklist gatekeeper for external IP senders
+        if host not in ("127.0.0.1", "::1") and is_source_ip(host):
+            approvals = _approval_map()
+            host_state = approvals.get(host)
+            if host_state == "rejected":
+                return None
+            require_approval = str(get_setting("require_host_approval", "false")).lower() in ("true", "1", "yes", "on")
+            if require_approval and host_state != "approved":
+                import time as _time
+                now_ts = _time.time()
+                touch_key = (str(config.DATABASE_PATH), host)
+                last_touch = _pending_touch_ts.get(touch_key, 0.0)
+                if host_state != "pending" or (now_ts - last_touch >= 15.0):
+                    _pending_touch_ts[touch_key] = now_ts
+                    if len(_pending_touch_ts) > 1024:
+                        _pending_touch_ts.clear()
+                    rep_host = str((metadata or {}).get("reported_host") or (metadata or {}).get("reporting_host") or "").strip()[:255]
+                    sample_app = str(app or "syslog").strip()[:128]
+                    sample_msg = "" if (app == "resource-monitor" and str(message).startswith(("HEARTBEAT", "METRICS "))) else str(message or "").strip()[:240]
+                    conn = get_db_connection()
+                    with (nullcontext() if _batch else conn):
+                        conn.execute(
+                            """
+                            INSERT INTO host_approvals(host, status, reported_host, sample_app, sample_message, first_seen, last_seen, seen_count)
+                            VALUES (?, 'pending', ?, ?, ?, ?, ?, 1)
+                            ON CONFLICT(host) DO UPDATE SET
+                                reported_host = CASE WHEN excluded.reported_host <> '' THEN excluded.reported_host ELSE host_approvals.reported_host END,
+                                sample_app = CASE WHEN excluded.sample_message <> '' THEN excluded.sample_app ELSE host_approvals.sample_app END,
+                                sample_message = CASE WHEN excluded.sample_message <> '' THEN excluded.sample_message ELSE host_approvals.sample_message END,
+                                last_seen = excluded.last_seen,
+                                seen_count = host_approvals.seen_count + 1
+                            """,
+                            (host, rep_host, sample_app, sample_msg, now_ts, now_ts),
+                        )
+                    if host_state != "pending":
+                        invalidate_approval_cache()
+                        from metrics_cache import invalidate as _inv_metrics
+                        _inv_metrics()
+                return None
     if apply_ingestion_rules and app == 'resource-monitor' and str(message).startswith('METRICS '):
         from resource_metrics import store
         conn = get_db_connection()
@@ -1146,10 +1264,26 @@ def get_dashboard_summary():
             entry['metadata'] = json.loads(entry['metadata'] or '{}')
         return result
     from incidents import open_count
+    pending_rows = conn.execute(
+        "SELECT host, reported_host, sample_app, sample_message, first_seen, last_seen, seen_count "
+        "FROM host_approvals WHERE status='pending' ORDER BY last_seen DESC"
+    ).fetchall()
+    pending_hosts = []
+    for prow in pending_rows:
+        pdict = dict(prow)
+        pdict['dns_name'] = dns_names.get(pdict['host'])
+        pending_hosts.append(pdict)
+    rejected_hosts = [
+        dict(r) for r in conn.execute(
+            "SELECT host, reported_host, last_seen, seen_count FROM host_approvals WHERE status='rejected' ORDER BY last_seen DESC"
+        ).fetchall()
+    ]
+    req_approval = str(get_setting("require_host_approval", "false")).lower() in ("true", "1", "yes", "on")
     return dict(**totals, open_incidents=open_count(), hosts=devices, unassigned_hosts=unassigned, known_hosts=len(devices),
         recent_hosts=sum(bool(host['recent']) for host in devices),
         heartbeat_hosts=sum(host['heartbeat_last_seen'] is not None for host in devices),
         offline_hosts=sum(host['status']=='offline' for host in devices),
+        pending_hosts=pending_hosts, rejected_hosts=rejected_hosts, require_host_approval=req_approval,
         latest=entries(), attention=entries(f"AND {recent}", prioritize=True, min_id=min_recent_id))
 
 

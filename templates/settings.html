@@ -385,9 +385,16 @@
             </section>
             <section data-settings-panel="system" hidden class="space-y-6">
                 <section class="bg-white border rounded-2xl p-4 space-y-3">
-                    <h3 class="font-semibold">Namen deiner Geräte auflösen</h3>
-                    <label class="block text-sm" for="dns_servers">Lokale DNS-Server</label><input id="dns_servers" class="w-full border rounded-lg p-2" placeholder="z. B. 192.168.1.100"><p class="text-xs text-slate-600">Leer = DNS des App-Servers. Höchstens drei IP-Adressen, durch Kommas getrennt, z. B. Pi-hole und Router.</p>
-                    <label class="block text-sm" for="dns_search_domain">Lokale DNS-Domain (optional)</label><input id="dns_search_domain" class="w-full border rounded-lg p-2" placeholder="z. B. schello"><p class="text-xs text-slate-600">Die App prüft Rückwärtsauflösung und gemeldete Hostnamen per DNS. Fehlende DNS-Einträge werden als „gemeldet, nicht DNS-bestätigt“ gekennzeichnet. Geräte bleiben ihrer Quell-IP zugeordnet.</p>
+                    <h3 class="font-semibold">Namen & Aufnahme deiner Geräte</h3>
+                    <div class="flex items-start gap-2.5 pb-2 border-b border-slate-100">
+                        <input id="require_host_approval" name="require_host_approval" type="checkbox" class="mt-0.5 rounded accent-sky-700">
+                        <div>
+                            <label class="text-sm font-medium text-slate-900 cursor-pointer" for="require_host_approval">Neue unbekannte Geräte vor Aufnahme erst bestätigen</label>
+                            <p class="text-xs text-slate-600 mt-0.5">Bereits bekannte Geräte senden weiter wie gewohnt. Meldet sich z. B. ein LXC-Container mit einer neuen IP-Adresse, fragt das Dashboard nach, ob du ihn annehmen oder einer alten IP zuordnen möchtest.</p>
+                        </div>
+                    </div>
+                    <label class="block text-sm" for="dns_servers">Lokale DNS-Server</label><input id="dns_servers" name="dns_servers" autocorrect="off" autocapitalize="none" spellcheck="false" class="w-full border rounded-lg p-2" placeholder="z. B. 192.168.1.100"><p class="text-xs text-slate-600">Leer = DNS des App-Servers. Höchstens drei IP-Adressen, durch Kommas getrennt, z. B. Pi-hole und Router.</p>
+                    <label class="block text-sm" for="dns_search_domain">Lokale DNS-Domain (optional)</label><input id="dns_search_domain" name="dns_search_domain" autocorrect="off" autocapitalize="none" spellcheck="false" class="w-full border rounded-lg p-2" placeholder="z. B. schello"><p class="text-xs text-slate-600">Die App prüft Rückwärtsauflösung und gemeldete Hostnamen per DNS. Fehlende DNS-Einträge werden als „gemeldet, nicht DNS-bestätigt“ gekennzeichnet. Geräte bleiben ihrer Quell-IP zugeordnet.</p>
                 </section>
 
                 <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -581,6 +588,7 @@
                 document.getElementById('max_database_mb').value = data.max_database_mb || 0;
                 document.getElementById('dns_servers').value = data.dns_servers || '';
                 document.getElementById('dns_search_domain').value = data.dns_search_domain || '';
+                document.getElementById('require_host_approval').checked = Boolean(data.require_host_approval);
             } catch (err) {
                 console.error('Error loading settings:', err);
                 showToast('Fehler beim Laden der Einstellungen', 'error');
@@ -607,6 +615,7 @@
 
                 dns_servers: document.getElementById('dns_servers').value.trim(),
                 dns_search_domain: document.getElementById('dns_search_domain').value.trim(),
+                require_host_approval: document.getElementById('require_host_approval').checked,
                 discard_debug: document.getElementById('discard_debug').checked,
                 max_database_mb: Number(document.getElementById('max_database_mb').value),
                 retention_days: parseInt(document.getElementById('retention_days').value) || 0

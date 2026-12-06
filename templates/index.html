@@ -135,7 +135,7 @@
             <a href="#overview" data-workflow="overview" class="workflow-link">Überblick</a>
             <a href="#logs" data-workflow="logs" class="workflow-link">Logs prüfen</a>
             <a href="#incidents" data-workflow="incidents" class="workflow-link">Vorfälle</a>
-            <a href="#devices" data-workflow="devices" class="workflow-link"><span class="device-tab-label">Gerätestatus</span><span class="device-tab-short">Geräte</span> <span id="offline-badge"></span></a>
+            <a href="#devices" data-workflow="devices" class="workflow-link"><span class="device-tab-label">Gerätestatus</span><span class="device-tab-short">Geräte</span> <span id="pending-hosts-badge" class="text-amber-700 font-semibold"></span> <span id="offline-badge"></span></a>
         </nav>
         <section data-panel="overview" class="space-y-6">
             <div class="overview-metrics grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -145,6 +145,7 @@
                 <button type="button" onclick="openLogFilter('CRITICAL_ALL', 'ALL', '24')" class="dashboard-card metric-critical text-left"><p class="dashboard-label">Critical · 24 Stunden</p><p id="overview-critical" class="dashboard-number text-pink-800">…</p><p class="dashboard-label mt-2">Kritische Meldungen prüfen →</p></button>
                 <button type="button" onclick="openLogFilter('WARN', 'ALL', '24')" class="dashboard-card metric-amber text-left"><p class="dashboard-label">Warnungen · 24 Stunden</p><p id="overview-warnings" class="dashboard-number text-amber-700">…</p><p class="dashboard-label mt-2">Warnungen prüfen →</p></button>
             </div>
+            <a id="overview-pending-hosts" hidden href="#devices" class="block rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-medium text-amber-900 hover:bg-amber-100 transition"></a>
             <a id="overview-storage-warning" hidden href="/settings#system" class="block rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800"></a>
             <a href="#incidents" class="block text-sm text-sky-700"><span id="overview-open-incidents">…</span> offene Vorfälle untersuchen →</a>
             <div id="overview-monitoring" class="rounded-xl border border-slate-200 bg-white/50 px-5 py-3 text-sm text-slate-700">Überwachung wird geladen …</div>
@@ -177,9 +178,24 @@
             <div class="flex justify-between"><button type="button" id="incident-prev" class="border rounded-lg p-2 text-sm">Zurück</button><button type="button" id="incident-next" class="border rounded-lg p-2 text-sm">Weiter</button></div>
         </section>
         <section data-panel="devices" hidden class="space-y-4">
+        <section id="pending-hosts-panel" hidden class="bg-amber-50/70 border border-amber-300 rounded-2xl p-4 space-y-3">
+            <div>
+                <h2 id="pending-hosts-title" class="text-sm font-semibold text-amber-950">Neue unbekannte Geräte warten auf Freigabe</h2>
+                <p class="text-xs text-amber-900 mt-1">Diese Quell-IPs haben Meldungen oder Lebenszeichen gesendet, sind aber noch nicht freigegeben. Hat ein bestehender LXC-Container oder Server eine neue IP erhalten, wähle unten einfach das alte Gerät aus – Logs, Vorfälle, Regeln und Name werden automatisch übernommen.</p>
+            </div>
+            <div id="pending-hosts-list" class="space-y-3"></div>
+        </section>
         <section class="bg-white border border-slate-200 rounded-2xl p-4 mb-6">
-            <h2 class="text-sm font-semibold text-slate-900">Alle bekannten Absender</h2>
-            <p class="text-xs text-slate-600 mt-1">Über „Benennen“ vergibst du Anzeigenamen. „Logs aktiv“ heißt: Meldung innerhalb der letzten 15 Minuten. Ohne aktuelle Logs ist ein Gerät nicht automatisch offline. Online/Offline wird nur mit Lebenszeichen überwacht.</p>
+            <div class="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                    <h2 class="text-sm font-semibold text-slate-900">Alle bekannten Absender</h2>
+                    <p class="text-xs text-slate-600 mt-1">Über „Benennen“ vergibst du Anzeigenamen. „Logs aktiv“ heißt: Meldung innerhalb der letzten 15 Minuten. Ohne aktuelle Logs ist ein Gerät nicht automatisch offline. Online/Offline wird nur mit Lebenszeichen überwacht.</p>
+                </div>
+                <div class="flex items-center gap-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                    <input id="toggle-host-approval" name="require_host_approval" type="checkbox" class="rounded accent-sky-700">
+                    <label for="toggle-host-approval" class="cursor-pointer select-none">Neue unbekannte IPs erst nach Bestätigung aufnehmen</label>
+                </div>
+            </div>
             <div class="grid sm:grid-cols-3 gap-3 mt-4">
                 <input id="device-search" type="search" aria-label="Geräte durchsuchen" placeholder="Gerät oder Host suchen …" oninput="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full">
                 <select id="device-status-filter" aria-label="Geräte nach Status filtern" onchange="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full"><option value="all">Alle Status</option><option value="offline">Nur offline</option><option value="online">Nur online</option><option value="syslog-active">Logs aktiv</option><option value="syslog-inactive">Keine aktuellen Logs</option></select>
@@ -206,6 +222,11 @@
                 <summary id="unassigned-summary" class="text-sm font-medium cursor-pointer"></summary>
                 <p class="text-xs text-slate-600 my-3">Für diese historischen oder internen Meldungen ist keine Quell-IP gespeichert. Sie zählen nicht als Geräte. Alle Logs bleiben erhalten und können hier geprüft werden.</p>
                 <div class="overflow-x-auto"><table class="device-table w-full text-left text-sm" aria-label="Meldungen ohne gespeicherte Quell-IP"><thead><tr><th>Alter Eintrag</th><th>Logs</th><th>Letzte Meldung</th><th>Aktion</th></tr></thead><tbody id="unassigned-rows"></tbody></table></div>
+            </details>
+            <details id="rejected-hosts-panel" hidden class="mt-4 border border-rose-200 bg-rose-50/40 rounded-xl p-3">
+                <summary id="rejected-hosts-summary" class="text-sm font-medium text-rose-900 cursor-pointer"></summary>
+                <p class="text-xs text-slate-600 my-2">Meldungen dieser Quell-IPs werden verworfen. Nach Freigabe erscheinen neue Meldungen wieder zur Prüfung oder Aufnahme.</p>
+                <div id="rejected-hosts-list" class="space-y-2 mt-2"></div>
             </details>
             <p id="udp-dropped" class="text-xs text-amber-700 mt-2"></p>
         </section>
@@ -1191,6 +1212,295 @@
             }
         }
 
+        let lastPendingHostsSignature = '';
+        async function toggleHostApproval(checked) {
+            const checkbox = document.getElementById('toggle-host-approval');
+            if (checkbox) checkbox.disabled = true;
+            try {
+                const res = await fetch('/api/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ require_host_approval: Boolean(checked) }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.detail || 'Einstellung konnte nicht gespeichert werden.');
+                clearDashboardSnapshot();
+                await fetchStats({ force: true, wake: true });
+                showToast(checked ? 'Bestätigung für neue Absender aktiviert (bestehende Geräte bleiben freigegeben).' : 'Automatische Aufnahme neuer Absender wieder aktiviert.', 'success');
+            } catch (err) {
+                if (checkbox) checkbox.checked = !checked;
+                showToast(err.message || 'Fehler beim Speichern', 'error');
+            } finally {
+                if (checkbox) checkbox.disabled = false;
+            }
+        }
+        document.getElementById('toggle-host-approval')?.addEventListener('change', (e) => toggleHostApproval(e.target.checked));
+
+        function suggestReplacedHost(pendingItem, knownHosts) {
+            const candidateNames = [pendingItem.dns_name, pendingItem.reported_host]
+                .filter(Boolean)
+                .map(v => String(v).trim().toLocaleLowerCase('de'));
+            if (!candidateNames.length) return '';
+            const matches = knownHosts.filter(h => {
+                if (h.host === pendingItem.host) return false;
+                const hNames = [h.display_host, h.dns_name, hostLabels[h.host]]
+                    .filter(Boolean)
+                    .map(v => String(v).trim().toLocaleLowerCase('de'));
+                return candidateNames.some(cn => hNames.some(hn => hn === cn || hn.split('.')[0] === cn.split('.')[0]));
+            });
+            if (!matches.length) return '';
+            matches.sort((a, b) => (a.status === 'offline' ? 0 : 1) - (b.status === 'offline' ? 0 : 1));
+            return matches[0].host;
+        }
+
+        async function approvePendingHost(hostIp, nameVal, replaceVal, submitBtn) {
+            if (submitBtn) submitBtn.disabled = true;
+            try {
+                const res = await fetch('/api/hosts/approve', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ host: hostIp, name: nameVal.trim(), replace_host: replaceVal }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.detail || 'Freigabe fehlgeschlagen');
+                lastPendingHostsSignature = '';
+                clearDashboardSnapshot();
+                await fetchStats({ force: true, wake: true });
+                await fetchFilters();
+                showToast(
+                    data.replaced_host
+                        ? `Gerät ${data.display_host} (${hostIp}) freigegeben – Daten von ${data.replaced_host} übernommen.`
+                        : `Gerät ${data.display_host} (${hostIp}) freigegeben.`,
+                    'success'
+                );
+            } catch (err) {
+                showToast(err.message || 'Fehler bei der Freigabe', 'error');
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        }
+
+        async function rejectPendingHost(hostIp, btn) {
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/api/hosts/reject', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ host: hostIp }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.detail || 'Blockieren fehlgeschlagen');
+                lastPendingHostsSignature = '';
+                clearDashboardSnapshot();
+                await fetchStats({ force: true, wake: true });
+                showToast(`Absender ${hostIp} blockiert.`, 'info');
+            } catch (err) {
+                showToast(err.message || 'Fehler beim Blockieren', 'error');
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        async function unblockRejectedHost(hostIp, btn) {
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/api/hosts/unblock', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ host: hostIp }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.detail || 'Aufheben der Sperre fehlgeschlagen');
+                clearDashboardSnapshot();
+                await fetchStats({ force: true, wake: true });
+                showToast(`Sperre für ${hostIp} aufgehoben.`, 'success');
+            } catch (err) {
+                showToast(err.message || 'Fehler beim Aufheben der Sperre', 'error');
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        function renderPendingHosts(pendingHosts, knownHosts) {
+            const panel = document.getElementById('pending-hosts-panel');
+            const list = document.getElementById('pending-hosts-list');
+            const title = document.getElementById('pending-hosts-title');
+            if (!panel || !list) return;
+            panel.hidden = !pendingHosts.length;
+            if (!pendingHosts.length) {
+                lastPendingHostsSignature = '';
+                list.replaceChildren();
+                return;
+            }
+            title.textContent = pendingHosts.length === 1
+                ? '1 neues unbekanntes Gerät wartet auf deine Entscheidung'
+                : `${pendingHosts.length} neue unbekannte Geräte warten auf deine Entscheidung`;
+
+            const sig = pendingHosts.map(p => p.host).join(',');
+            if (panel.contains(document.activeElement) && sig === lastPendingHostsSignature) {
+                for (const item of pendingHosts) {
+                    const metaEl = panel.querySelector(`[data-pending-meta="${CSS.escape(item.host)}"]`);
+                    if (metaEl) {
+                        const lastStr = item.last_seen ? new Date(item.last_seen * 1000).toLocaleString('de-DE') : 'gerade eben';
+                        metaEl.textContent = `Zuletzt gesehen: ${lastStr} · ${item.seen_count || 1} Verbindungsversuch(e)`;
+                    }
+                }
+                return;
+            }
+            lastPendingHostsSignature = sig;
+            list.replaceChildren();
+
+            const offlineKnown = knownHosts.filter(h => h.status === 'offline');
+            const otherKnown = knownHosts.filter(h => h.status !== 'offline');
+
+            pendingHosts.forEach((item, idx) => {
+                const safeIdx = `${idx}-${item.host.replace(/[^a-zA-Z0-9]/g, '-')}`;
+                const form = document.createElement('form');
+                form.method = 'POST';
+                form.action = '/api/hosts/approve';
+                form.className = 'bg-white border border-amber-200 rounded-xl p-4 shadow-sm space-y-3';
+                const headingId = `pending-heading-${safeIdx}`;
+                form.setAttribute('aria-labelledby', headingId);
+
+                const topRow = document.createElement('div');
+                topRow.className = 'flex flex-wrap items-start justify-between gap-2';
+                const info = document.createElement('div');
+                const h3 = document.createElement('h3');
+                h3.id = headingId;
+                h3.className = 'text-sm font-semibold text-slate-900';
+                const detectedName = item.dns_name || item.reported_host || '';
+                h3.textContent = detectedName ? `${item.host} · gemeldet als „${detectedName}“` : `Neue Quell-IP ${item.host}`;
+                const meta = document.createElement('p');
+                meta.className = 'text-xs text-slate-600 mt-0.5';
+                meta.setAttribute('data-pending-meta', item.host);
+                const lastStr = item.last_seen ? new Date(item.last_seen * 1000).toLocaleString('de-DE') : 'gerade eben';
+                meta.textContent = `Zuletzt gesehen: ${lastStr} · ${item.seen_count || 1} Verbindungsversuch(e)`;
+                info.append(h3, meta);
+                if (item.sample_message || item.sample_app) {
+                    const sample = document.createElement('p');
+                    sample.className = 'text-xs text-slate-500 mt-1 font-mono truncate max-w-2xl';
+                    sample.textContent = item.sample_message
+                        ? `[${item.sample_app || 'syslog'}] ${item.sample_message}`
+                        : `Dienst: ${item.sample_app}`;
+                    info.append(sample);
+                }
+                topRow.append(info);
+
+                const controls = document.createElement('div');
+                controls.className = 'grid sm:grid-cols-2 gap-3';
+
+                const nameField = document.createElement('div');
+                nameField.className = 'flex flex-col gap-1';
+                const nameId = `pending-name-${safeIdx}`;
+                const nameLabel = document.createElement('label');
+                nameLabel.htmlFor = nameId;
+                nameLabel.className = 'text-xs font-medium text-slate-700';
+                nameLabel.textContent = 'Anzeigename (optional)';
+                const nameInput = document.createElement('input');
+                nameInput.type = 'text';
+                nameInput.id = nameId;
+                nameInput.name = 'name';
+                nameInput.maxLength = 80;
+                nameInput.setAttribute('autocorrect', 'off');
+                nameInput.setAttribute('autocapitalize', 'none');
+                nameInput.spellcheck = false;
+                nameInput.placeholder = 'z. B. pve-docker oder iobroker';
+                nameInput.value = detectedName;
+                nameInput.className = 'border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 bg-white';
+                nameField.append(nameLabel, nameInput);
+
+                const replaceField = document.createElement('div');
+                replaceField.className = 'flex flex-col gap-1';
+                const replaceId = `pending-replace-${safeIdx}`;
+                const replaceLabel = document.createElement('label');
+                replaceLabel.htmlFor = replaceId;
+                replaceLabel.className = 'text-xs font-medium text-slate-700';
+                replaceLabel.textContent = 'IP-Wechsel eines bekannten Geräts? (optional)';
+                const replaceSelect = document.createElement('select');
+                replaceSelect.id = replaceId;
+                replaceSelect.name = 'replace_host';
+                replaceSelect.className = 'border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 bg-white';
+                replaceSelect.append(new Option('Nein – als neues Gerät aufnehmen', ''));
+                if (offlineKnown.length) {
+                    const grp = document.createElement('optgroup');
+                    grp.label = 'Aktuell offline (wahrscheinlicher IP-Wechsel)';
+                    for (const h of offlineKnown) {
+                        const lbl = h.display_host && h.display_host !== h.host ? `${h.display_host} (${h.host})` : h.host;
+                        grp.append(new Option(lbl, h.host));
+                    }
+                    replaceSelect.append(grp);
+                }
+                if (otherKnown.length) {
+                    const grp = document.createElement('optgroup');
+                    grp.label = 'Weitere bekannte Geräte';
+                    for (const h of otherKnown) {
+                        const lbl = h.display_host && h.display_host !== h.host ? `${h.display_host} (${h.host})` : h.host;
+                        grp.append(new Option(lbl, h.host));
+                    }
+                    replaceSelect.append(grp);
+                }
+                const suggestedOld = suggestReplacedHost(item, knownHosts);
+                if (suggestedOld) {
+                    replaceSelect.value = suggestedOld;
+                    const hint = document.createElement('span');
+                    hint.id = `pending-hint-${safeIdx}`;
+                    hint.className = 'text-[11px] text-amber-800';
+                    hint.textContent = `Namensübereinstimmung mit ${suggestedOld} vorausgewählt – übernimmt Logs & Regeln.`;
+                    replaceSelect.setAttribute('aria-describedby', hint.id);
+                    replaceField.append(replaceLabel, replaceSelect, hint);
+                } else {
+                    replaceField.append(replaceLabel, replaceSelect);
+                }
+                controls.append(nameField, replaceField);
+
+                const actions = document.createElement('div');
+                actions.className = 'flex flex-wrap items-center gap-2 pt-1';
+                const approveBtn = document.createElement('button');
+                approveBtn.type = 'submit';
+                approveBtn.className = 'px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold transition';
+                approveBtn.textContent = 'Gerät akzeptieren';
+                const rejectBtn = document.createElement('button');
+                rejectBtn.type = 'button';
+                rejectBtn.className = 'px-3 py-2 rounded-lg bg-white hover:bg-rose-50 border border-rose-300 text-rose-700 text-xs font-medium transition';
+                rejectBtn.textContent = 'Blockieren';
+                rejectBtn.addEventListener('click', () => rejectPendingHost(item.host, rejectBtn));
+                actions.append(approveBtn, rejectBtn);
+
+                form.addEventListener('submit', (e) => {
+                    e.preventDefault();
+                    approvePendingHost(item.host, nameInput.value, replaceSelect.value, approveBtn);
+                });
+
+                form.append(topRow, controls, actions);
+                list.append(form);
+            });
+        }
+
+        function renderRejectedHosts(rejectedHosts) {
+            const panel = document.getElementById('rejected-hosts-panel');
+            const summary = document.getElementById('rejected-hosts-summary');
+            const list = document.getElementById('rejected-hosts-list');
+            if (!panel || !list) return;
+            panel.hidden = !rejectedHosts.length;
+            if (!rejectedHosts.length) {
+                list.replaceChildren();
+                return;
+            }
+            summary.textContent = `Blockierte Quell-IPs (${rejectedHosts.length})`;
+            list.replaceChildren();
+            for (const item of rejectedHosts) {
+                const row = document.createElement('div');
+                row.className = 'flex flex-wrap items-center justify-between gap-2 bg-white border border-rose-200 rounded-lg px-3 py-2 text-xs';
+                const label = document.createElement('span');
+                label.className = 'font-medium text-slate-800';
+                label.textContent = item.reported_host ? `${item.host} (${item.reported_host})` : item.host;
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'text-sky-700 hover:underline font-medium';
+                btn.textContent = 'Sperre aufheben';
+                btn.addEventListener('click', () => unblockRejectedHost(item.host, btn));
+                row.append(label, btn);
+                list.append(row);
+            }
+        }
+
         function renderUnassignedHosts(hosts) {
             document.getElementById('unassigned-hosts').hidden = !hosts.length;
             document.getElementById('unassigned-summary').textContent = `Meldungen ohne gespeicherte Quell-IP (${hosts.reduce((sum, host) => sum + host.log_count, 0).toLocaleString('de-DE')} Logs · ${hosts.length} Einträge)`;
@@ -1378,7 +1688,22 @@
                 document.getElementById('overview-warnings').textContent = data.warnings_24h;
                 document.getElementById('overview-monitoring').textContent = `${data.known_hosts} bekannte Absender · ${data.heartbeat_hosts} mit Lebenszeichen-Überwachung · ${data.offline_hosts} davon offline`;
                 document.getElementById('offline-badge').textContent = data.offline_hosts ? `(${data.offline_hosts} offline)` : '';
-                document.getElementById('onboarding-hint').hidden = data.known_hosts > 0;
+                const pendingList = data.pending_hosts || [];
+                const pendingBadge = document.getElementById('pending-hosts-badge');
+                if (pendingBadge) pendingBadge.textContent = pendingList.length ? `(${pendingList.length} neu)` : '';
+                const overviewPending = document.getElementById('overview-pending-hosts');
+                if (overviewPending) {
+                    overviewPending.hidden = !pendingList.length;
+                    if (pendingList.length) {
+                        const previewIps = pendingList.slice(0, 3).map(p => p.reported_host ? `${p.host} (${p.reported_host})` : p.host).join(', ');
+                        overviewPending.textContent = pendingList.length === 1
+                            ? `Neues Gerät meldet sich: ${previewIps} – jetzt prüfen, akzeptieren oder IP-Wechsel zuordnen →`
+                            : `${pendingList.length} neue Geräte warten auf Bestätigung (${previewIps}${pendingList.length > 3 ? ' …' : ''}) – jetzt prüfen →`;
+                    }
+                }
+                const approvalToggle = document.getElementById('toggle-host-approval');
+                if (approvalToggle && !approvalToggle.disabled) approvalToggle.checked = Boolean(data.require_host_approval);
+                document.getElementById('onboarding-hint').hidden = (data.known_hosts > 0 || pendingList.length > 0);
                 document.getElementById('udp-dropped').textContent = data.udp_dropped ? `${data.udp_dropped} UDP-Meldungen seit Start wegen Überlast verworfen` : '';
                 if (activeWorkflow() === 'overview') {
                 renderOverviewEvents('overview-attention', data.attention, 'Keine kritischen Ereignisse, Fehler oder Warnungen in den letzten 24 Stunden.');
@@ -1386,7 +1711,12 @@
                 const overviewDevices = document.getElementById('overview-devices'); overviewDevices.replaceChildren();
                 data.hosts.slice(0, 6).forEach(host => overviewDevices.append(deviceCard(host)));
                 }
-                if (activeWorkflow() === 'devices') { renderDeviceTable(data.hosts); renderUnassignedHosts(data.unassigned_hosts || []); }
+                if (activeWorkflow() === 'devices') {
+                    renderPendingHosts(pendingList, data.hosts || []);
+                    renderDeviceTable(data.hosts);
+                    renderUnassignedHosts(data.unassigned_hosts || []);
+                    renderRejectedHosts(data.rejected_hosts || []);
+                }
             document.getElementById('dashboard-updated').textContent = saved
                 ? `Gespeicherter Stand vom ${dashboardTime(data)} · wird im Hintergrund aktualisiert …`
                 : `Stand ${dashboardTime(data)} · automatische Aktualisierung alle 10 Sekunden`;

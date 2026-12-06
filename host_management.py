@@ -63,6 +63,7 @@ def remove_host(host):
             conn.execute(f'DELETE FROM {table} WHERE host=?',(host,))
         conn.execute('DELETE FROM source_dns WHERE ip=?',(host,))
         conn.execute('DELETE FROM resource_samples WHERE host=?',(host,))
+        conn.execute('DELETE FROM host_approvals WHERE host=?',(host,))
         # A stored analysis may cover several hosts; this reset is explicit in the dialog.
         conn.execute('DELETE FROM analysis_cache')
         rules_row = conn.execute("SELECT value FROM settings WHERE key='alert_rules'").fetchone()
@@ -80,6 +81,7 @@ def remove_host(host):
             except (ValueError,TypeError):
                 pass
     database.invalidate_settings_cache()
+    database.invalidate_approval_cache()
     return count
 
 
@@ -152,3 +154,160 @@ async def api_prune_stale_hosts(body: PruneStalePayload, request: Request):
     from metrics_cache import invalidate
     invalidate()
     return {'success': True, 'removed_count': len(removed), 'hosts': removed}
+
+
+def _same_origin_check(request: Request) -> None:
+    origin = request.headers.get('origin')
+    if request.headers.get('sec-fetch-site') == 'cross-site' or (
+        origin and origin.rstrip('/') != str(request.base_url).rstrip('/')
+    ):
+        raise HTTPException(403, 'Aktion bitte aus derselben App starten.')
+
+
+class HostApprovalPayload(BaseModel):
+    host: str = Field(..., min_length=1, max_length=255)
+    name: str = Field('', max_length=80)
+    replace_host: str = Field('', max_length=255)
+
+
+class HostDecisionPayload(BaseModel):
+    host: str = Field(..., min_length=1, max_length=255)
+
+
+def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict:
+    import time
+    from incidents import compute_fingerprint
+    now_ts = time.time()
+    conn = database.get_db_connection()
+    clean_name = name.strip()
+    old_host = replace_host.strip()
+    if old_host and old_host == host:
+        old_host = ''
+    if old_host:
+        old_host = address(old_host)
+
+    with conn:
+        inherited_name = ''
+        if old_host:
+            alias_row = conn.execute('SELECT name FROM host_aliases WHERE host=?', (old_host,)).fetchone()
+            if alias_row and alias_row['name']:
+                inherited_name = alias_row['name']
+            # Move historical logs (triggers keep log_counters exact)
+            conn.execute('UPDATE logs SET host=? WHERE host=?', (host, old_host))
+            # Merge or move incidents
+            old_incidents = conn.execute('SELECT * FROM incidents WHERE host=?', (old_host,)).fetchall()
+            for inc in old_incidents:
+                new_fp = compute_fingerprint(host, inc['app'], inc['level'], inc['message'])
+                conn.execute(
+                    '''INSERT INTO incidents(fingerprint,host,app,level,message,first_seen,last_seen,occurrences,status,resolved_at,muted_until)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(fingerprint) DO UPDATE SET
+                           first_seen=MIN(first_seen,excluded.first_seen),
+                           last_seen=MAX(last_seen,excluded.last_seen),
+                           occurrences=occurrences+excluded.occurrences''',
+                    (new_fp, host, inc['app'], inc['level'], inc['message'], inc['first_seen'], inc['last_seen'],
+                     inc['occurrences'], inc['status'], inc['resolved_at'], inc['muted_until']),
+                )
+            conn.execute('DELETE FROM incidents WHERE host=?', (old_host,))
+            # Update host-scoped alert rules
+            rules_row = conn.execute("SELECT value FROM settings WHERE key='alert_rules'").fetchone()
+            if rules_row:
+                try:
+                    rules = json.loads(rules_row['value'])
+                    changed_rules = False
+                    for r in rules:
+                        if r.get('host') == old_host:
+                            r['host'] = host
+                            changed_rules = True
+                    if changed_rules:
+                        conn.execute("UPDATE settings SET value=? WHERE key='alert_rules'", (json.dumps(rules, ensure_ascii=False),))
+                except (ValueError, TypeError):
+                    pass
+            names_row = conn.execute("SELECT value FROM settings WHERE key='syslog_source_names'").fetchone()
+            if names_row:
+                try:
+                    names = json.loads(names_row['value'])
+                    if isinstance(names, dict) and old_host in names:
+                        old_cfg_name = names.pop(old_host)
+                        if not inherited_name and isinstance(old_cfg_name, str) and old_cfg_name.strip():
+                            inherited_name = old_cfg_name.strip()
+                        conn.execute("UPDATE settings SET value=? WHERE key='syslog_source_names'", (json.dumps(names, ensure_ascii=False),))
+                except (ValueError, TypeError):
+                    pass
+            conn.execute('DELETE FROM analysis_cache')
+            for tbl in ('monitored_hosts', 'host_aliases', 'resource_samples', 'rule_notifications', 'host_approvals'):
+                conn.execute(f'DELETE FROM {tbl} WHERE host=?', (old_host,))
+            conn.execute('DELETE FROM source_dns WHERE ip=?', (old_host,))
+
+        conn.execute(
+            """
+            INSERT INTO host_approvals(host, status, first_seen, last_seen, seen_count)
+            VALUES (?, 'approved', ?, ?, 1)
+            ON CONFLICT(host) DO UPDATE SET status='approved', last_seen=excluded.last_seen
+            """,
+            (host, now_ts, now_ts),
+        )
+        final_name = clean_name or inherited_name
+        if final_name:
+            conn.execute(
+                'INSERT INTO host_aliases(host,name) VALUES(?,?) ON CONFLICT(host) DO UPDATE SET name=excluded.name',
+                (host, final_name),
+            )
+
+    database.invalidate_settings_cache()
+    database.invalidate_approval_cache()
+    if old_host:
+        from notification_gate import forget_host
+        forget_host(old_host)
+        from alerter import forget_host as forget_alert_history
+        forget_alert_history(old_host)
+        from host_resolution import forget_source
+        forget_source(old_host)
+    from metrics_cache import invalidate
+    invalidate()
+    return {'success': True, 'host': host, 'replaced_host': old_host or None, 'display_host': final_name or host}
+
+
+def set_host_approval_status_sync(host: str, status: str) -> dict:
+    import time
+    now_ts = time.time()
+    conn = database.get_db_connection()
+    with conn:
+        if status == 'unblock':
+            conn.execute("DELETE FROM host_approvals WHERE host=? AND status='rejected'", (host,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO host_approvals(host, status, first_seen, last_seen, seen_count)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(host) DO UPDATE SET status=excluded.status, last_seen=excluded.last_seen
+                """,
+                (host, status, now_ts, now_ts),
+            )
+    database.invalidate_approval_cache()
+    from metrics_cache import invalidate
+    invalidate()
+    return {'success': True, 'host': host, 'status': status}
+
+
+@router.post('/approve')
+async def api_approve_host(body: HostApprovalPayload, request: Request):
+    _same_origin_check(request)
+    host = address(body.host.strip())
+    if any(ord(c) < 32 for c in body.name):
+        raise HTTPException(422, 'Bitte einen gültigen einzeiligen Anzeigenamen verwenden.')
+    return await asyncio.to_thread(approve_host_sync, host, body.name, body.replace_host)
+
+
+@router.post('/reject')
+async def api_reject_host(body: HostDecisionPayload, request: Request):
+    _same_origin_check(request)
+    host = address(body.host.strip())
+    return await asyncio.to_thread(set_host_approval_status_sync, host, 'rejected')
+
+
+@router.post('/unblock')
+async def api_unblock_host(body: HostDecisionPayload, request: Request):
+    _same_origin_check(request)
+    host = address(body.host.strip())
+    return await asyncio.to_thread(set_host_approval_status_sync, host, 'unblock')

@@ -98,5 +98,84 @@ class HostRemovalTests(unittest.TestCase):
                 self.assertNotIn('192.0.2.200', remaining)
         asyncio.run(check())
 
+    def test_host_approval_gatekeeper_ip_migration_and_reject_unblock(self):
+        # Enabling require_host_approval pre-approves existing hosts (192.0.2.1 and 192.0.2.10)
+        database.save_all_settings({'require_host_approval': True})
+        self.assertTrue(database.get_all_settings()['require_host_approval'])
+
+        # Existing host continues to ingest normally
+        saved_known = database.insert_log(
+            '192.0.2.1', 'app', 'INFO', 'still allowed',
+            metadata={'source_ip': '192.0.2.1'}, apply_ingestion_rules=True
+        )
+        self.assertIsNotNone(saved_known)
+
+        # Brand-new LXC IP is held in pending_hosts and not stored in logs or monitored_hosts
+        saved_new = database.insert_log(
+            '192.0.2.250', 'systemd', 'WARN', 'container booted on new ip',
+            metadata={'source_ip': '192.0.2.250', 'reported_host': 'Name 192.0.2.10'},
+            apply_ingestion_rules=True,
+        )
+        self.assertIsNone(saved_new)
+        summary = database.get_dashboard_summary()
+        self.assertEqual(len(summary['pending_hosts']), 1)
+        self.assertEqual(summary['pending_hosts'][0]['host'], '192.0.2.250')
+        self.assertEqual(summary['pending_hosts'][0]['reported_host'], 'Name 192.0.2.10')
+        self.assertEqual(database.get_logs(host='192.0.2.250')[1], 0)
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test') as client:
+                # Cross-origin must be blocked
+                self.assertEqual(
+                    (await client.post('/api/hosts/approve', json={'host': '192.0.2.250'}, headers={'Origin': 'https://evil.example'})).status_code,
+                    403,
+                )
+                # Approve 192.0.2.250 as replacement for old IP 192.0.2.10
+                res = await client.post(
+                    '/api/hosts/approve',
+                    json={'host': '192.0.2.250', 'name': '', 'replace_host': '192.0.2.10'},
+                )
+                self.assertEqual(res.status_code, 200)
+                body = res.json()
+                self.assertEqual(body['replaced_host'], '192.0.2.10')
+                self.assertEqual(body['display_host'], 'Name 192.0.2.10')
+
+                # Old logs, incidents, alias, and host-scoped alert_rules migrated to 192.0.2.250
+                self.assertEqual(database.get_logs(host='192.0.2.10')[1], 0)
+                self.assertEqual(database.get_logs(host='192.0.2.250')[1], 1)
+                rules_by_id = {r['id']: r['host'] for r in database.get_all_settings()['alert_rules']}
+                self.assertEqual(rules_by_id['other'], '192.0.2.250')
+                self.assertEqual(database.get_dashboard_summary()['pending_hosts'], [])
+
+                # Subsequent logs from 192.0.2.250 are now accepted
+                after_approve = database.insert_log(
+                    '192.0.2.250', 'systemd', 'INFO', 'accepted now',
+                    metadata={'source_ip': '192.0.2.250'}, apply_ingestion_rules=True
+                )
+                self.assertIsNotNone(after_approve)
+
+                # Rejecting a noisy unknown IP drops traffic, unblocking allows pending prompt again
+                self.assertIsNone(database.insert_log(
+                    '192.0.2.99', 'scanner', 'WARN', 'probe',
+                    metadata={'source_ip': '192.0.2.99'}, apply_ingestion_rules=True
+                ))
+                self.assertEqual((await client.post('/api/hosts/reject', json={'host': '192.0.2.99'})).status_code, 200)
+                dash = database.get_dashboard_summary()
+                self.assertEqual(dash['pending_hosts'], [])
+                self.assertEqual([r['host'] for r in dash['rejected_hosts']], ['192.0.2.99'])
+                self.assertIsNone(database.insert_log(
+                    '192.0.2.99', 'scanner', 'WARN', 'still blocked',
+                    metadata={'source_ip': '192.0.2.99'}, apply_ingestion_rules=True
+                ))
+                self.assertEqual(database.get_dashboard_summary()['pending_hosts'], [])
+
+                self.assertEqual((await client.post('/api/hosts/unblock', json={'host': '192.0.2.99'})).status_code, 200)
+                self.assertIsNone(database.insert_log(
+                    '192.0.2.99', 'scanner', 'WARN', 'asks again after unblock',
+                    metadata={'source_ip': '192.0.2.99'}, apply_ingestion_rules=True
+                ))
+                self.assertEqual([p['host'] for p in database.get_dashboard_summary()['pending_hosts']], ['192.0.2.99'])
+        asyncio.run(check())
+
 
 if __name__ == '__main__':unittest.main()
