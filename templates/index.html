@@ -183,7 +183,7 @@
             <div class="grid sm:grid-cols-3 gap-3 mt-4">
                 <input id="device-search" type="search" aria-label="Geräte durchsuchen" placeholder="Gerät oder Host suchen …" oninput="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full">
                 <select id="device-status-filter" aria-label="Geräte nach Status filtern" onchange="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full"><option value="all">Alle Status</option><option value="offline">Nur offline</option><option value="online">Nur online</option><option value="syslog-active">Logs aktiv</option><option value="syslog-inactive">Keine aktuellen Logs</option></select>
-                <select id="device-sort" aria-label="Geräte sortieren" onchange="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full"><option value="name">Name A–Z</option><option value="status">Offline zuerst</option><option value="name-desc">Name Z–A</option><option value="activity">Letzte Meldung: neueste zuerst</option><option value="errors">Fehler: meiste zuerst</option><option value="logs">Logs: meiste zuerst</option></select>
+                <select id="device-sort" aria-label="Geräte sortieren" onchange="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full"><option value="online-first" selected>Online & Aktive zuerst</option><option value="status">Offline zuerst</option><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="activity">Letzte Meldung: neueste zuerst</option><option value="errors">Fehler: meiste zuerst</option><option value="logs">Logs: meiste zuerst</option></select>
             </div>
             <details id="resource-setup" class="mt-3 border border-sky-200 rounded-xl p-3 text-sm bg-sky-50">
                 <summary class="cursor-pointer font-medium text-sky-800">Keine CPU-/RAM-Werte? Client-Monitor installieren oder aktualisieren</summary>
@@ -192,7 +192,10 @@
                 <button type="button" class="text-sky-700 mt-2" onclick="copyText(document.getElementById('resource-install-command').textContent)">Befehl kopieren</button>
                 <p class="mt-2 text-xs">Danach erscheint der erste Messstand normalerweise innerhalb von zwei Minuten. Reine Syslog-Weiterleitung sowie QNAP/UniFi liefern damit keine Messwerte.</p>
             </details>
-            <p id="device-list-count" class="text-xs text-slate-500 mt-3" role="status"></p>
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <p id="device-list-count" class="text-xs text-slate-600" role="status"></p>
+                <button id="prune-stale-hosts-btn" type="button" hidden onclick="pruneStaleHosts()" class="px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs text-amber-800 transition"></button>
+            </div>
             <div class="mt-3 overflow-x-auto rounded-xl border border-slate-200">
                 <table id="device-status-table" class="device-table w-full text-left text-sm" aria-label="Alle bekannten Geräte">
                     <thead class="bg-slate-50 text-xs text-slate-600"><tr><th scope="col">Name / DNS</th><th scope="col">Quell-IP</th><th scope="col">Status</th><th scope="col">CPU / RAM / Speicherplatz</th><th scope="col">Letzte Aktivität</th><th scope="col">Logs gesamt</th><th scope="col">Fehler · 24 h</th><th scope="col">Aktionen</th></tr></thead>
@@ -1165,6 +1168,29 @@
                 : {label:'Keine aktuellen Logs', style:'unknown', hint:'Seit mindestens 15 Minuten keine Meldung. Das bedeutet nicht automatisch offline.'};
         }
 
+        async function pruneStaleHosts() {
+            const btn = document.getElementById('prune-stale-hosts-btn');
+            if (!confirm('Alle verwaisten Offline-Einträge entfernen, die seit mehr als 7 Tagen kein Lebenszeichen gesendet haben und 0 gespeicherte Logs besitzen? Sollte ein Gerät später wieder senden, erscheint es automatisch neu.')) return;
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/api/hosts/prune-stale', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-RSyslog-Action': 'prune-stale' },
+                    body: JSON.stringify({ days: 7 }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.detail || 'Bereinigung fehlgeschlagen');
+                clearDashboardSnapshot();
+                await fetchStats({ force: true, wake: true });
+                await fetchFilters();
+                showToast(`${data.removed_count} verwaiste Altgeräte entfernt.`, 'success');
+            } catch (err) {
+                showToast(err.message || 'Fehler beim Entfernen verwaister Einträge', 'error');
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+
         function renderUnassignedHosts(hosts) {
             document.getElementById('unassigned-hosts').hidden = !hosts.length;
             document.getElementById('unassigned-summary').textContent = `Meldungen ohne gespeicherte Quell-IP (${hosts.reduce((sum, host) => sum + host.log_count, 0).toLocaleString('de-DE')} Logs · ${hosts.length} Einträge)`;
@@ -1213,7 +1239,9 @@
             const byName = (a,b) => name(a).localeCompare(name(b), 'de', {numeric:true, sensitivity:'base'}) || a.host.localeCompare(b.host, 'de', {numeric:true});
             hosts = cachedDeviceHosts.filter(host => (!query || `${name(host)} ${host.host}`.toLocaleLowerCase('de').includes(query)) && (state === 'all' || host.status === state || (state === 'syslog-active' && host.status === 'syslog' && host.recent) || (state === 'syslog-inactive' && host.status === 'syslog' && !host.recent)));
             const rank = {offline:0, online:1, syslog:2};
+            const onlineRank = h => h.status === 'online' ? 0 : (h.status === 'syslog' && h.recent ? 1 : (h.status === 'syslog' ? 2 : 3));
             hosts.sort((a,b) => {
+                if (sort === 'online-first') return onlineRank(a) - onlineRank(b) || Math.max(b.last_activity || 0, b.heartbeat_last_seen || 0) - Math.max(a.last_activity || 0, a.heartbeat_last_seen || 0) || byName(a,b);
                 if (sort === 'name') return byName(a,b);
                 if (sort === 'name-desc') return byName(b,a);
                 if (sort === 'errors') return b.errors_24h - a.errors_24h || byName(a,b);
@@ -1223,7 +1251,19 @@
             });
             const tbody = document.getElementById('monitored-hosts');
             tbody.replaceChildren();
-            document.getElementById('device-list-count').textContent = `${hosts.length} von ${cachedDeviceHosts.length} Geräten angezeigt`;
+            const onlineTotal = cachedDeviceHosts.filter(h => h.status === 'online').length;
+            const activeSyslogTotal = cachedDeviceHosts.filter(h => h.status === 'syslog' && h.recent).length;
+            const offlineTotal = cachedDeviceHosts.filter(h => h.status === 'offline').length;
+            const nowSec = Date.now() / 1000;
+            const staleGhosts = cachedDeviceHosts.filter(h => h.status === 'offline' && !h.log_count && (nowSec - (h.heartbeat_last_seen || 0) > 7 * 86400));
+            const pruneBtn = document.getElementById('prune-stale-hosts-btn');
+            if (pruneBtn) {
+                pruneBtn.hidden = staleGhosts.length === 0;
+                if (staleGhosts.length > 0) {
+                    pruneBtn.textContent = `${staleGhosts.length} verwaiste Altgeräte (> 7 Tage offline, 0 Logs) entfernen`;
+                }
+            }
+            document.getElementById('device-list-count').textContent = `${hosts.length} von ${cachedDeviceHosts.length} Geräten angezeigt · ${onlineTotal} Online${activeSyslogTotal ? ` · ${activeSyslogTotal} Logs aktiv` : ''} · ${offlineTotal} Offline`;
             if (!hosts.length) {
                 const row = document.createElement('tr'), cell = document.createElement('td');
                 cell.colSpan = 8; cell.textContent = cachedDeviceHosts.length ? 'Keine Geräte für diese Suche oder diesen Status.' : 'Noch keine Geräte bekannt. Geräte erscheinen nach der ersten Meldung oder einem Lebenszeichen.';

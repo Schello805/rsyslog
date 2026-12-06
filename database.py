@@ -1118,7 +1118,11 @@ def get_dashboard_summary():
         host['name_source'] = 'manual' if host['host'] in explicit_names else 'dns' if host['host'] in dns_names else 'reported' if host['host'] in reported_names else 'ip'
         host["display_host"] = aliases.get(host["host"], host["host"])
     unassigned = [host for host in hosts.values() if host['source_ip'] is None]
-    devices = sorted((host for host in hosts.values() if host['source_ip'] is not None), key=lambda h: (h['status'] != 'offline', -max(h['heartbeat_last_seen'] or 0, h.get('last_activity') or 0), h['host'].lower()))
+    def _device_sort_key(h):
+        stale_ghost = (h['status'] == 'offline' and not h.get('log_count') and (now - (h.get('heartbeat_last_seen') or 0) > 7 * 86400))
+        rank = 2 if stale_ghost else (0 if h['status'] == 'offline' else 1)
+        return (rank, -max(h['heartbeat_last_seen'] or 0, h.get('last_activity') or 0), h['host'].lower())
+    devices = sorted((host for host in hosts.values() if host['source_ip'] is not None), key=_device_sort_key)
     def entries(extra='', prioritize=False, min_id=None):
         if prioritize and min_id is None:
             return []

@@ -108,3 +108,47 @@ async def remove(body: Removal, request: Request):
     from host_resolution import forget_source
     forget_source(host)
     return {'success':True,'host':host,'deleted_logs':count}
+
+
+class PruneStalePayload(BaseModel):
+    days: int = Field(7, ge=1, le=3650)
+
+
+def prune_stale_hosts(days: int = 7):
+    """Removes dead heartbeat/resource entries that have 0 stored logs and no activity for `days`."""
+    import time
+    cutoff = time.time() - (days * 86400)
+    conn = database.get_db_connection()
+    candidates = set()
+    for row in conn.execute("SELECT host FROM monitored_hosts WHERE last_seen < ?", (cutoff,)):
+        candidates.add(row['host'])
+    for row in conn.execute("SELECT host FROM resource_samples WHERE sampled_at < ?", (cutoff,)):
+        candidates.add(row['host'])
+
+    removed = []
+    with conn:
+        for h in sorted(candidates):
+            has_logs = conn.execute("SELECT 1 FROM logs WHERE host=? LIMIT 1", (h,)).fetchone()
+            if has_logs:
+                continue
+            recent_hb = conn.execute("SELECT 1 FROM monitored_hosts WHERE host=? AND last_seen >= ?", (h, cutoff)).fetchone()
+            recent_res = conn.execute("SELECT 1 FROM resource_samples WHERE host=? AND sampled_at >= ?", (h, cutoff)).fetchone()
+            if recent_hb or recent_res:
+                continue
+            conn.execute("DELETE FROM monitored_hosts WHERE host=?", (h,))
+            conn.execute("DELETE FROM resource_samples WHERE host=?", (h,))
+            removed.append(h)
+    return removed
+
+
+@router.post('/prune-stale')
+async def api_prune_stale_hosts(body: PruneStalePayload, request: Request):
+    origin = request.headers.get('origin')
+    if ((origin and origin.rstrip('/') != str(request.base_url).rstrip('/'))
+            or request.headers.get('sec-fetch-site') == 'cross-site'
+            or request.headers.get('x-rsyslog-action') != 'prune-stale'):
+        raise HTTPException(403, 'Bereinigung bitte aus derselben App starten.')
+    removed = await asyncio.to_thread(prune_stale_hosts, body.days)
+    from metrics_cache import invalidate
+    invalidate()
+    return {'success': True, 'removed_count': len(removed), 'hosts': removed}
