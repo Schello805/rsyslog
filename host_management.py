@@ -4,6 +4,7 @@ import json
 import re
 import shlex
 from ipaddress import ip_address
+from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, Field
 import database
@@ -52,37 +53,76 @@ async def preview(request: Request, host: str = Query(...,max_length=255)):
 
 class Removal(BaseModel):
     host: str = Field(...,max_length=255)
-    confirm_host: str = Field(...,max_length=255)
+    confirm_host: Optional[str] = Field(None,max_length=255)
 
 
-def remove_host(host):
+class BatchRemoval(BaseModel):
+    hosts: List[str] = Field(..., min_length=1, max_length=500)
+
+
+def remove_hosts(host_list: List[str]) -> int:
+    if not host_list:
+        return 0
+    unique_hosts = list(dict.fromkeys(host_list))
+    placeholders = ','.join('?' for _ in unique_hosts)
     conn = database.get_db_connection()
+    # Validate settings JSON upfront so corrupt alert_rules fails atomically before any deletion
+    rules_row = conn.execute("SELECT value FROM settings WHERE key='alert_rules'").fetchone()
+    parsed_rules = json.loads(rules_row['value']) if rules_row else None
+
+    total_to_delete = conn.execute(f'SELECT COUNT(*) FROM logs WHERE host IN ({placeholders})', unique_hosts).fetchone()[0]
+    deleted_logs = 0
+    host_set = set(unique_hosts)
+
+    if total_to_delete > 25000:
+        while True:
+            with conn:
+                chunk = conn.execute(
+                    f'DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE host IN ({placeholders}) LIMIT 10000)',
+                    unique_hosts,
+                ).rowcount
+            deleted_logs += chunk
+            if chunk < 10000:
+                break
+
     with conn:
-        count = conn.execute('DELETE FROM logs WHERE host=?',(host,)).rowcount
-        for table in ('monitored_hosts','host_aliases','incidents','rule_notifications'):
-            conn.execute(f'DELETE FROM {table} WHERE host=?',(host,))
-        conn.execute('DELETE FROM source_dns WHERE ip=?',(host,))
-        conn.execute('DELETE FROM resource_samples WHERE host=?',(host,))
-        conn.execute('DELETE FROM host_approvals WHERE host=?',(host,))
-        # A stored analysis may cover several hosts; this reset is explicit in the dialog.
+        deleted_logs += conn.execute(f'DELETE FROM logs WHERE host IN ({placeholders})', unique_hosts).rowcount
+        for table in ('monitored_hosts', 'host_aliases', 'incidents', 'rule_notifications', 'resource_samples', 'host_approvals'):
+            conn.execute(f'DELETE FROM {table} WHERE host IN ({placeholders})', unique_hosts)
+        conn.execute(f'DELETE FROM source_dns WHERE ip IN ({placeholders})', unique_hosts)
         conn.execute('DELETE FROM analysis_cache')
-        rules_row = conn.execute("SELECT value FROM settings WHERE key='alert_rules'").fetchone()
-        if rules_row:
-            rules = json.loads(rules_row['value'])
-            rules = [rule for rule in rules if rule.get('host') != host]
-            conn.execute("UPDATE settings SET value=? WHERE key='alert_rules'",(json.dumps(rules,ensure_ascii=False),))
+        if parsed_rules is not None:
+            filtered_rules = [rule for rule in parsed_rules if rule.get('host') not in host_set]
+            conn.execute("UPDATE settings SET value=? WHERE key='alert_rules'", (json.dumps(filtered_rules, ensure_ascii=False),))
         names_row = conn.execute("SELECT value FROM settings WHERE key='syslog_source_names'").fetchone()
         if names_row:
             try:
                 names = json.loads(names_row['value'])
-                if isinstance(names,dict) and host in names:
-                    names.pop(host)
-                    conn.execute("UPDATE settings SET value=? WHERE key='syslog_source_names'",(json.dumps(names),))
-            except (ValueError,TypeError):
+                if isinstance(names, dict) and (host_set & names.keys()):
+                    for h in unique_hosts:
+                        names.pop(h, None)
+                    conn.execute("UPDATE settings SET value=? WHERE key='syslog_source_names'", (json.dumps(names),))
+            except (ValueError, TypeError):
                 pass
     database.invalidate_settings_cache()
     database.invalidate_approval_cache()
-    return count
+    return deleted_logs
+
+
+def remove_host(host):
+    return remove_hosts([host])
+
+
+def _forget_removed_hosts(host_list: List[str]) -> None:
+    from metrics_cache import invalidate
+    invalidate()
+    from notification_gate import forget_host
+    from alerter import forget_host as forget_alert_history
+    from host_resolution import forget_source
+    for h in host_list:
+        forget_host(h)
+        forget_alert_history(h)
+        forget_source(h)
 
 
 @router.post('/remove')
@@ -91,25 +131,43 @@ async def remove(body: Removal, request: Request):
     if ((origin and origin.rstrip('/') != str(request.base_url).rstrip('/'))
             or request.headers.get('sec-fetch-site') == 'cross-site'
             or request.headers.get('x-rsyslog-action') != 'remove-host'):
-        raise HTTPException(403,'Geräte bitte über den Entfernen-Dialog der App löschen.')
+        raise HTTPException(403,'Geräte bitte über die App löschen.')
     host = address(body.host)
-    if body.confirm_host != host:
-        raise HTTPException(422,'Zur Bestätigung die vollständige Quell-IP eingeben.')
+    if body.confirm_host is not None and body.confirm_host != host:
+        raise HTTPException(422,'Abweichende Bestätigungs-IP übergeben.')
     from ai_analysis import _busy, _snapshots
     if _busy.locked():
         raise HTTPException(409,'Eine KI-Analyse läuft noch. Bitte danach erneut entfernen.')
     async with _busy:
         count = await asyncio.to_thread(remove_host,host)
         _snapshots.clear()
-    from metrics_cache import invalidate
-    invalidate()
-    from notification_gate import forget_host
-    forget_host(host)
-    from alerter import forget_host as forget_alert_history
-    forget_alert_history(host)
-    from host_resolution import forget_source
-    forget_source(host)
+    _forget_removed_hosts([host])
     return {'success':True,'host':host,'deleted_logs':count}
+
+
+@router.post('/remove-batch')
+async def remove_batch(body: BatchRemoval, request: Request):
+    origin = request.headers.get('origin')
+    if ((origin and origin.rstrip('/') != str(request.base_url).rstrip('/'))
+            or request.headers.get('sec-fetch-site') == 'cross-site'
+            or request.headers.get('x-rsyslog-action') != 'remove-host'):
+        raise HTTPException(403, 'Geräte bitte über die App löschen.')
+    cleaned_hosts = list(dict.fromkeys(address(h.strip()) for h in body.hosts if h and h.strip()))
+    if not cleaned_hosts:
+        raise HTTPException(422, 'Mindestens eine gültige Quell-IP auswählen.')
+    from ai_analysis import _busy, _snapshots
+    if _busy.locked():
+        raise HTTPException(409, 'Eine KI-Analyse läuft noch. Bitte danach erneut entfernen.')
+    async with _busy:
+        deleted_logs = await asyncio.to_thread(remove_hosts, cleaned_hosts)
+        _snapshots.clear()
+    _forget_removed_hosts(cleaned_hosts)
+    return {
+        'success': True,
+        'removed_count': len(cleaned_hosts),
+        'hosts': cleaned_hosts,
+        'deleted_logs': deleted_logs,
+    }
 
 
 class PruneStalePayload(BaseModel):

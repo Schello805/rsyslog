@@ -74,9 +74,33 @@ class HostRemovalTests(unittest.TestCase):
                 self.assertEqual((await client.post('/api/hosts/remove',json=body,headers={**headers,'Origin':'https://other'})).status_code,403)
                 self.assertEqual((await client.post('/api/hosts/remove',json={**body,'confirm_host':'wrong'},headers=headers)).status_code,422)
                 self.assertEqual(database.get_logs()[1],2)
-                response=await client.post('/api/hosts/remove',json=body,headers=headers)
+                # Direct frontend delete without confirm_host works immediately
+                response=await client.post('/api/hosts/remove',json={'host':'192.0.2.1'},headers=headers)
                 self.assertEqual(response.status_code,200)
                 self.assertEqual(response.json()['deleted_logs'],1)
+        asyncio.run(check())
+
+    def test_batch_remove_deletes_multiple_selected_hosts_at_once(self):
+        database.insert_log('192.0.2.50', 'app', 'INFO', 'keep me', metadata={'source_ip': '192.0.2.50'})
+        database.touch_monitored_host('192.0.2.50')
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test') as client:
+                payload = {'hosts': ['192.0.2.1', '192.0.2.10']}
+                self.assertEqual((await client.post('/api/hosts/remove-batch', json=payload)).status_code, 403)
+                headers = {'X-RSyslog-Action': 'remove-host'}
+                self.assertEqual(
+                    (await client.post('/api/hosts/remove-batch', json=payload, headers={**headers, 'Origin': 'https://evil.example'})).status_code,
+                    403,
+                )
+                res = await client.post('/api/hosts/remove-batch', json=payload, headers=headers)
+                self.assertEqual(res.status_code, 200)
+                data = res.json()
+                self.assertEqual(data['removed_count'], 2)
+                self.assertEqual(data['deleted_logs'], 2)
+                self.assertEqual([h['host'] for h in database.get_monitored_hosts()], ['192.0.2.50'])
+                self.assertEqual(database.get_logs()[1], 1)
+                self.assertEqual(database.get_all_settings()['alert_rules'], [])
+                self.assertEqual(json.loads(database.get_setting('syslog_source_names')), {})
         asyncio.run(check())
 
     def test_prune_stale_removes_only_zero_log_old_offline_entries(self):

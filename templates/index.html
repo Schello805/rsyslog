@@ -210,12 +210,17 @@
             </details>
             <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
                 <p id="device-list-count" class="text-xs text-slate-600" role="status"></p>
-                <button id="prune-stale-hosts-btn" type="button" hidden onclick="pruneStaleHosts()" class="px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs text-amber-800 transition"></button>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button id="select-offline-btn" type="button" hidden class="px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-300 text-xs text-slate-700 transition"></button>
+                    <button id="select-inactive-btn" type="button" hidden class="px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-300 text-xs text-slate-700 transition"></button>
+                    <button id="clear-device-selection-btn" type="button" hidden class="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-xs text-slate-600 transition">Auswahl aufheben</button>
+                    <button id="delete-selected-hosts-btn" type="button" hidden class="px-3.5 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold shadow-sm transition"></button>
+                </div>
             </div>
             <div class="mt-3 overflow-x-auto rounded-xl border border-slate-200">
                 <table id="device-status-table" class="device-table w-full text-left text-sm" aria-label="Alle bekannten Geräte">
-                    <thead class="bg-slate-50 text-xs text-slate-600"><tr><th scope="col">Name / DNS</th><th scope="col">Quell-IP</th><th scope="col">Status</th><th scope="col">CPU / RAM / Speicherplatz</th><th scope="col">Letzte Aktivität</th><th scope="col">Logs gesamt</th><th scope="col">Fehler · 24 h</th><th scope="col">Aktionen</th></tr></thead>
-                    <tbody id="monitored-hosts"><tr><td colspan="8">Geräteliste wird geladen …</td></tr></tbody>
+                    <thead class="bg-slate-50 text-xs text-slate-600"><tr><th scope="col" class="device-select-cell"><input id="device-select-all" type="checkbox" class="rounded accent-sky-700 cursor-pointer"><label for="device-select-all" class="visually-hidden">Alle angezeigten Geräte auswählen</label></th><th scope="col">Name / DNS</th><th scope="col">Quell-IP</th><th scope="col">Status</th><th scope="col">CPU / RAM / Speicherplatz</th><th scope="col">Letzte Aktivität</th><th scope="col">Logs gesamt</th><th scope="col">Fehler · 24 h</th><th scope="col">Aktionen</th></tr></thead>
+                    <tbody id="monitored-hosts"><tr><td colspan="9">Geräteliste wird geladen …</td></tr></tbody>
                 </table>
             </div>
             <details id="unassigned-hosts" hidden class="mt-4 border rounded-xl p-3">
@@ -1540,8 +1545,85 @@
         }
 
         let cachedDeviceHosts = [];
+        const selectedDeviceHosts = new Set();
+        let visibleDeviceHosts = [];
+        let lastClickedDeviceHost = null;
+
+        function updateDeviceSelectionControls() {
+            const offlineHosts = cachedDeviceHosts.filter(h => h.status === 'offline');
+            const inactiveHosts = cachedDeviceHosts.filter(h => h.status === 'offline' || (h.status === 'syslog' && !h.recent));
+
+            const selectOfflineBtn = document.getElementById('select-offline-btn');
+            if (selectOfflineBtn) {
+                selectOfflineBtn.hidden = offlineHosts.length === 0;
+                selectOfflineBtn.textContent = `Offline auswählen (${offlineHosts.length})`;
+            }
+
+            const selectInactiveBtn = document.getElementById('select-inactive-btn');
+            if (selectInactiveBtn) {
+                selectInactiveBtn.hidden = inactiveHosts.length === 0 || inactiveHosts.length === offlineHosts.length;
+                selectInactiveBtn.textContent = `Alle Inaktiven auswählen (${inactiveHosts.length})`;
+            }
+
+            const clearBtn = document.getElementById('clear-device-selection-btn');
+            if (clearBtn) clearBtn.hidden = selectedDeviceHosts.size === 0;
+
+            const deleteBtn = document.getElementById('delete-selected-hosts-btn');
+            if (deleteBtn) {
+                deleteBtn.hidden = selectedDeviceHosts.size === 0;
+                deleteBtn.textContent = selectedDeviceHosts.size === 1
+                    ? '1 ausgewähltes Gerät löschen'
+                    : `${selectedDeviceHosts.size} ausgewählte Geräte löschen`;
+            }
+
+            const selectAll = document.getElementById('device-select-all');
+            if (selectAll) {
+                const visibleIps = visibleDeviceHosts.map(h => h.host);
+                const selectedVisibleCount = visibleIps.filter(ip => selectedDeviceHosts.has(ip)).length;
+                selectAll.disabled = visibleIps.length === 0;
+                selectAll.checked = visibleIps.length > 0 && selectedVisibleCount === visibleIps.length;
+                selectAll.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < visibleIps.length;
+            }
+        }
+
+        document.getElementById('device-select-all')?.addEventListener('change', e => {
+            if (e.target.checked) {
+                for (const h of visibleDeviceHosts) selectedDeviceHosts.add(h.host);
+            } else {
+                for (const h of visibleDeviceHosts) selectedDeviceHosts.delete(h.host);
+            }
+            renderDeviceTable();
+        });
+        document.getElementById('select-offline-btn')?.addEventListener('click', () => {
+            for (const h of cachedDeviceHosts) {
+                if (h.status === 'offline') selectedDeviceHosts.add(h.host);
+            }
+            renderDeviceTable();
+        });
+        document.getElementById('select-inactive-btn')?.addEventListener('click', () => {
+            for (const h of cachedDeviceHosts) {
+                if (h.status === 'offline' || (h.status === 'syslog' && !h.recent)) selectedDeviceHosts.add(h.host);
+            }
+            renderDeviceTable();
+        });
+        document.getElementById('clear-device-selection-btn')?.addEventListener('click', () => {
+            selectedDeviceHosts.clear();
+            lastClickedDeviceHost = null;
+            renderDeviceTable();
+        });
+        document.getElementById('delete-selected-hosts-btn')?.addEventListener('click', () => {
+            const chosen = cachedDeviceHosts.filter(h => selectedDeviceHosts.has(h.host));
+            if (chosen.length) openHostRemoval(chosen);
+        });
+
         function renderDeviceTable(hosts) {
-            if (hosts) cachedDeviceHosts = hosts;
+            if (hosts) {
+                cachedDeviceHosts = hosts;
+                const knownSet = new Set(hosts.map(h => h.host));
+                for (const ip of [...selectedDeviceHosts]) {
+                    if (!knownSet.has(ip)) selectedDeviceHosts.delete(ip);
+                }
+            }
             const query = document.getElementById('device-search').value.trim().toLocaleLowerCase('de');
             const state = document.getElementById('device-status-filter').value;
             const sort = document.getElementById('device-sort').value;
@@ -1559,31 +1641,61 @@
                 if (sort === 'activity') return Math.max(b.last_activity || 0,b.heartbeat_last_seen || 0) - Math.max(a.last_activity || 0,a.heartbeat_last_seen || 0) || byName(a,b);
                 return (rank[a.status] ?? 2) - (rank[b.status] ?? 2) || byName(a,b);
             });
+            visibleDeviceHosts = hosts;
             const tbody = document.getElementById('monitored-hosts');
             tbody.replaceChildren();
             const onlineTotal = cachedDeviceHosts.filter(h => h.status === 'online').length;
             const activeSyslogTotal = cachedDeviceHosts.filter(h => h.status === 'syslog' && h.recent).length;
             const offlineTotal = cachedDeviceHosts.filter(h => h.status === 'offline').length;
-            const nowSec = Date.now() / 1000;
-            const staleGhosts = cachedDeviceHosts.filter(h => h.status === 'offline' && !h.log_count && (nowSec - (h.heartbeat_last_seen || 0) > 7 * 86400));
-            const pruneBtn = document.getElementById('prune-stale-hosts-btn');
-            if (pruneBtn) {
-                pruneBtn.hidden = staleGhosts.length === 0;
-                if (staleGhosts.length > 0) {
-                    pruneBtn.textContent = `${staleGhosts.length} verwaiste Altgeräte (> 7 Tage offline, 0 Logs) entfernen`;
-                }
-            }
-            document.getElementById('device-list-count').textContent = `${hosts.length} von ${cachedDeviceHosts.length} Geräten angezeigt · ${onlineTotal} Online${activeSyslogTotal ? ` · ${activeSyslogTotal} Logs aktiv` : ''} · ${offlineTotal} Offline`;
+            document.getElementById('device-list-count').textContent = `${hosts.length} von ${cachedDeviceHosts.length} Geräten angezeigt · ${onlineTotal} Online${activeSyslogTotal ? ` · ${activeSyslogTotal} Logs aktiv` : ''} · ${offlineTotal} Offline${selectedDeviceHosts.size ? ` · ${selectedDeviceHosts.size} ausgewählt` : ''}`;
+            updateDeviceSelectionControls();
             if (!hosts.length) {
                 const row = document.createElement('tr'), cell = document.createElement('td');
-                cell.colSpan = 8; cell.textContent = cachedDeviceHosts.length ? 'Keine Geräte für diese Suche oder diesen Status.' : 'Noch keine Geräte bekannt. Geräte erscheinen nach der ersten Meldung oder einem Lebenszeichen.';
+                cell.colSpan = 9; cell.textContent = cachedDeviceHosts.length ? 'Keine Geräte für diese Suche oder diesen Status.' : 'Noch keine Geräte bekannt. Geräte erscheinen nach der ersten Meldung oder einem Lebenszeichen.';
                 row.append(cell); tbody.append(row); return;
             }
-            for (const host of hosts) {
+            hosts.forEach((host, rowIdx) => {
                 const row = document.createElement('tr');
+                if (selectedDeviceHosts.has(host.host)) row.className = 'bg-sky-50/70';
                 const cell = text => {const td = document.createElement('td'); td.textContent = text; row.append(td); return td;};
-                const identity = cell(host.display_host || hostLabels[host.host] || host.host);
-                identity.className = 'font-medium';
+
+                const selTd = document.createElement('td');
+                selTd.className = 'device-select-cell';
+                const cbId = `device-sel-${rowIdx}-${host.host.replace(/[^a-zA-Z0-9]/g, '-')}`;
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.id = cbId;
+                cb.checked = selectedDeviceHosts.has(host.host);
+                cb.className = 'rounded accent-sky-700 cursor-pointer';
+                const cbLabel = document.createElement('label');
+                cbLabel.htmlFor = cbId;
+                cbLabel.className = 'visually-hidden';
+                const displayHostName = host.display_host || hostLabels[host.host] || host.host;
+                cbLabel.textContent = `${displayHostName} (${host.host}) auswählen`;
+                cb.addEventListener('click', ev => {
+                    const shouldSelect = cb.checked;
+                    if (ev.shiftKey && lastClickedDeviceHost) {
+                        const prevIdx = visibleDeviceHosts.findIndex(item => item.host === lastClickedDeviceHost);
+                        if (prevIdx !== -1) {
+                            const [start, end] = prevIdx < rowIdx ? [prevIdx, rowIdx] : [rowIdx, prevIdx];
+                            for (let i = start; i <= end; i++) {
+                                if (shouldSelect) selectedDeviceHosts.add(visibleDeviceHosts[i].host);
+                                else selectedDeviceHosts.delete(visibleDeviceHosts[i].host);
+                            }
+                        }
+                    } else if (shouldSelect) {
+                        selectedDeviceHosts.add(host.host);
+                    } else {
+                        selectedDeviceHosts.delete(host.host);
+                    }
+                    lastClickedDeviceHost = host.host;
+                    renderDeviceTable();
+                });
+                selTd.append(cb, cbLabel);
+                row.append(selTd);
+
+                const identity = cell(displayHostName);
+                identity.className = 'font-medium device-name-cell';
                 if (host.dns_name && identity.textContent !== host.dns_name) {
                     const original = document.createElement('small'); original.className = 'block text-xs text-slate-500 mt-1';
                     original.textContent = `DNS: ${host.dns_name}`; identity.append(original);
@@ -1644,7 +1756,7 @@
                 remove.setAttribute('aria-label', `${host.display_host || host.host} entfernen`);
                 remove.addEventListener('click', () => openHostRemoval(host));
                 group.append(logs, edit, remove); actions.append(group); tbody.append(row);
-            }
+            });
         }
 
         function renderOverviewEvents(id, logs, empty) {
@@ -2258,13 +2370,18 @@
             window.dispatchEvent(new CustomEvent('rsyslog-tab-resumed', { detail: { force, wake } }));
         }
         window.addEventListener('rsyslog-host-removed', event => {
-            const host = event.detail.host;
-            cachedDeviceHosts = cachedDeviceHosts.filter(device => device.host !== host);
+            const removedList = event.detail.hosts || (event.detail.host ? [event.detail.host] : []);
+            const removedSet = new Set(removedList);
+            cachedDeviceHosts = cachedDeviceHosts.filter(device => !removedSet.has(device.host));
+            for (const ip of removedList) {
+                selectedDeviceHosts.delete(ip);
+                excludedHosts.delete(ip);
+            }
+            saveExcludedHosts();
+            if (removedSet.has(document.getElementById('filter-host').value)) document.getElementById('filter-host').value = 'ALL';
             renderDeviceTable(); clearDashboardSnapshot();
-            excludedHosts.delete(host); saveExcludedHosts();
-            if (document.getElementById('filter-host').value === host) document.getElementById('filter-host').value = 'ALL';
-            updateHostNameButton(); fetchStats(); fetchFilters();
-            showToast('Gerät und zugehörige Daten entfernt.', 'success');
+            updateHostNameButton(); fetchStats({ force: true, wake: true }); fetchFilters();
+            showToast(removedList.length > 1 ? `${removedList.length} Geräte samt Daten entfernt.` : 'Gerät und zugehörige Daten entfernt.', 'success');
         });
         window.addEventListener('hashchange', showWorkflow);
 
@@ -2380,18 +2497,21 @@
 <script src="/assets/ai-analysis.js" defer></script>
 <script src="/assets/incidents.js" defer></script>
 
-<dialog id="remove-host-dialog" class="bg-white text-slate-900 border rounded-2xl p-5 w-full max-w-2xl shadow-xl" style="max-height:90vh;overflow:auto">
-    <div class="flex justify-between gap-3"><h2 class="font-semibold">Gerät entfernen</h2><button type="button" id="remove-host-close">Schließen</button></div>
-    <p id="remove-host-identity" class="font-medium my-3"></p>
-    <p class="text-sm">1. Auf dem betroffenen Linux-Client (Debian/Ubuntu, Proxmox VE/PBS oder Gast) ausführen. Der Befehl entfernt den Monitor und die passende Weiterleitung; lokales rsyslog und andere Ziele bleiben erhalten. Bei UniFi/QNAP stattdessen das Syslog-Ziel in den Geräteeinstellungen entfernen.</p>
-    <pre class="bg-slate-50 border rounded-lg p-3 my-3 text-xs whitespace-pre-wrap break-words"><code id="remove-host-command"></code></pre>
-    <button type="button" id="remove-host-copy" disabled class="border rounded-lg p-2 text-sm">Deinstallationsbefehl kopieren</button>
-    <p class="text-sm mt-4">2. Danach das Gerät aus dieser App löschen. Neue Meldungen oder Lebenszeichen können es erneut hinzufügen.</p>
-    <p id="remove-host-scope" class="text-sm text-rose-800 my-3"></p>
-    <label for="remove-host-confirm" class="block text-sm">Zum endgültigen Löschen die vollständige Quell-IP eingeben:</label>
-    <input id="remove-host-confirm" autocomplete="off" class="w-full border rounded-lg p-2 my-2">
-    <button type="button" id="remove-host-submit" disabled class="bg-rose-700 text-white rounded-lg p-3 disabled:opacity-40">Gerät inklusive Daten endgültig löschen</button>
-    <p id="remove-host-status" role="status" class="text-sm my-3"></p>
+<dialog id="remove-host-dialog" aria-labelledby="remove-host-title" class="bg-white text-slate-900 border rounded-2xl p-5 w-full max-w-lg shadow-xl" style="max-height:90vh;overflow:auto">
+    <div class="flex items-center justify-between gap-3"><h2 id="remove-host-title" class="font-semibold text-base">Gerät löschen</h2><button type="button" id="remove-host-close" class="text-xs text-slate-500 hover:text-slate-900">Schließen</button></div>
+    <p id="remove-host-identity" class="font-medium text-sm text-slate-900 mt-3 break-words"></p>
+    <p id="remove-host-scope" class="text-xs text-slate-600 mt-2 leading-relaxed"></p>
+    <details id="remove-host-client-details" class="mt-3 border border-slate-200 rounded-xl p-3 text-xs text-slate-600 bg-slate-50/60">
+        <summary class="cursor-pointer text-sky-700 font-medium">Optional: Deinstallationsbefehl für einen noch aktiven Linux-Client anzeigen</summary>
+        <p class="mt-2">Nur nötig, falls das Gerät noch läuft und keine Logs/Heartbeats mehr senden soll:</p>
+        <pre class="bg-white border rounded-lg p-2.5 my-2 text-xs whitespace-pre-wrap break-words"><code id="remove-host-command"></code></pre>
+        <button type="button" id="remove-host-copy" disabled class="border bg-white rounded-lg px-2.5 py-1.5 text-xs text-sky-700">Befehl kopieren</button>
+    </details>
+    <div class="flex flex-wrap justify-end gap-2 mt-5">
+        <button type="button" id="remove-host-cancel" class="px-4 py-2 rounded-lg border border-slate-300 text-sm text-slate-700 hover:bg-slate-50">Abbrechen</button>
+        <button type="button" id="remove-host-submit" class="px-4 py-2 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-sm font-semibold disabled:opacity-40">Jetzt löschen</button>
+    </div>
+    <p id="remove-host-status" role="status" class="text-xs text-rose-700 mt-2"></p>
 </dialog>
 <script src="/assets/host-removal.js" defer></script>
 </body>

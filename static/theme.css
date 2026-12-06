@@ -120,6 +120,13 @@ main, main section, main .grid > *, header a, footer > div { min-width:0; }
 .device-table th, .device-table td { padding:12px 14px; vertical-align:middle; border-bottom:1px solid #e2e8f0; }
 .device-table th { font-weight:600; white-space:nowrap; }
 .device-table td:first-child { min-width:170px; overflow-wrap:anywhere; }
+.device-table th.device-select-cell, .device-table td.device-select-cell { min-width:0; width:40px; padding-right:6px; overflow-wrap:normal; }
+.device-table td.device-name-cell { min-width:170px; overflow-wrap:anywhere; }
+.visually-hidden:where(:not(:focus-within, :active)) {
+    position:absolute !important; clip-path:inset(50%) !important; overflow:hidden !important;
+    width:1px !important; height:1px !important; margin:-1px !important; padding:0 !important;
+    border:0 !important; white-space:nowrap !important;
+}
 .device-table tbody tr:last-child td { border-bottom:0; }
 .device-table tbody tr:hover { background:#f8fafc; }
 .device-state { display:inline-block; border-radius:999px; padding:4px 9px; font-size:11px; font-weight:600; white-space:nowrap; }
