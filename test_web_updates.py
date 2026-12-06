@@ -189,6 +189,16 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(json.loads((self.root/'status.json').read_text())['state'], state)
             self.assertFalse((self.root/'request/start').exists())
 
+    def test_failed_update_maps_disk_full_log_to_safe_german_reason(self):
+        (self.root / 'status.json').write_text(json.dumps({'state': 'failed', 'message': 'Update fehlgeschlagen.'}))
+        (self.root / 'progress').write_text('backup')
+        (self.root / 'update.log').write_text('cp: error writing /var/backups/db: No space left on device\n<script>evil</script>\n')
+        job = updates.job_status()
+        self.assertEqual(job['state'], 'failed')
+        self.assertEqual(job['phase_label'], 'Sichern')
+        self.assertEqual(job['reason'], 'Kein freier Speicherplatz auf dem Server für die Sicherung.')
+        self.assertNotIn('<script>', json.dumps(job))
+
 
 if __name__ == '__main__':
     unittest.main()

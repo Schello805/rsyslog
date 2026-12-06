@@ -17,6 +17,26 @@ _start_lock = asyncio.Lock()
 _service_cache = (0, None)
 
 
+def _diagnose_failure_reason() -> str | None:
+    """Maps known failure signatures in update.log to fixed, safe German hints (never echoes raw log lines)."""
+    try:
+        log_text = (CONTROL / 'update.log').read_text(encoding='utf-8', errors='ignore')[-4096:]
+    except OSError:
+        return None
+    lower = log_text.lower()
+    if 'no space left on device' in lower or 'auf dem gerät ist kein speicherplatz mehr verfügbar' in lower:
+        return 'Kein freier Speicherplatz auf dem Server für die Sicherung.'
+    if 'gesundheitsprüfung fehlgeschlagen' in lower:
+        return 'Gesundheitsprüfung nach Neustart dauerte zu lange (Rollback ausgeführt).'
+    if 'could not resolve host' in lower or 'unable to access' in lower or 'failed to connect' in lower:
+        return 'GitHub konnte vom Server aus nicht erreicht werden.'
+    if 'ein update läuft bereits' in lower:
+        return 'Ein anderes Update lief bereits.'
+    if 'eigener database_path' in lower:
+        return 'Benutzerdefinierter DATABASE_PATH erfordert manuelles Update.'
+    return None
+
+
 def _service_state():
     """Read the fixed helper unit for old status files without a process identity."""
     global _service_cache
@@ -75,6 +95,10 @@ def job_status():
             phase = ''
         if phase in phases:
             job = dict(job,phase=phase,phase_label=phases[phase][0],step=phases[phase][1],total_steps=7)
+        if job.get('state') == 'failed':
+            reason = _diagnose_failure_reason()
+            if reason:
+                job = dict(job, reason=reason, message=f"{reason} {job.get('message', '')}".strip())
     return job
 
 

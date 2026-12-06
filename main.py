@@ -165,8 +165,13 @@ async def api_start_update(request: Request):
     from urllib.parse import urlsplit
     from updates import request_update
     origin = request.headers.get('origin')
-    if origin and (urlsplit(origin).scheme, urlsplit(origin).netloc) != (request.url.scheme, request.headers.get('host')):
-        raise HTTPException(403, 'Updates müssen von derselben Oberfläche gestartet werden')
+    if origin:
+        parsed_origin = (urlsplit(origin).scheme, urlsplit(origin).netloc)
+        direct_target = (request.url.scheme, request.headers.get('host'))
+        fwd_proto = (request.headers.get('x-forwarded-proto') or request.url.scheme).split(',')[0].strip()
+        fwd_host = (request.headers.get('x-forwarded-host') or request.headers.get('host') or '').split(',')[0].strip()
+        if parsed_origin not in (direct_target, (fwd_proto, fwd_host)):
+            raise HTTPException(403, 'Updates müssen von derselben Oberfläche gestartet werden')
     if request.headers.get('sec-fetch-site') == 'cross-site' or request.headers.get('x-rsyslog-update') != '1':
         raise HTTPException(403, 'Updates bitte über den Update-Dialog der App starten')
     return await request_update()

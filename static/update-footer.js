@@ -60,7 +60,8 @@ systemctl restart rsyslog-web</pre>
         if (job.state === 'failed') {
             waiting = false;
             storePending(false);
-            status.textContent = `Update fehlgeschlagen${job.phase_label ? ` · ${job.phase_label}` : ''} · Serverstatus prüfen`;
+            const detail = job.reason ? ` · ${job.reason}` : ' · Serverstatus prüfen';
+            status.textContent = `Update fehlgeschlagen${job.phase_label ? ` (${job.phase_label})` : ''}${detail}`;
             status.title = job.message || '';
             return false;
         }

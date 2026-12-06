@@ -30,6 +30,7 @@ ref=${RSYSLOG_REF:-main}
 work=$(mktemp -d "${app%/*}/.rsyslog-web-update.XXXXXX")
 echo "Update-Vorbereitung: $work"
 backup=''
+tmp_db_backup=''
 changed=0
 was_active=0
 cleanup() {
@@ -46,10 +47,21 @@ cleanup() {
         if [[ -d $backup/data ]]; then
             rm -rf /var/lib/rsyslog-web
             cp -a "$backup/data" /var/lib/rsyslog-web
+        elif [[ -n $tmp_db_backup && -d $tmp_db_backup/data ]]; then
+            rm -rf /var/lib/rsyslog-web
+            cp -a "$tmp_db_backup/data" /var/lib/rsyslog-web
         fi
         if ((was_active)); then systemctl start rsyslog-web || echo 'Dienst konnte nicht wieder gestartet werden.' >&2; fi
+    elif ((result != 0 && changed == 0)); then
+        # Remove incomplete backup directory if pre-swap step (e.g. disk full during cp) failed
+        if [[ -n $backup && -d $backup ]]; then
+            rm -rf "$backup" || true
+        fi
     fi
-    rm -rf "$work"
+    if [[ -n $tmp_db_backup && -d $tmp_db_backup ]]; then
+        rm -rf "$tmp_db_backup" || true
+    fi
+    rm -rf "$work" || true
     exit "$result"
 }
 trap cleanup EXIT
@@ -104,17 +116,38 @@ for old_b in /var/backups/rsyslog-web-*; do
     fi
 done
 echo 'Erstelle Sicherungsverzeichnis …'
+backup_parent=$(dirname /var/backups/rsyslog-web-placeholder)
+mkdir -p "$backup_parent"
 backup=$(mktemp -d /var/backups/rsyslog-web-$(date +%Y%m%d-%H%M%S).XXXXXX)
 chmod 0700 "$backup"
 cp -a /etc/rsyslog-web.env "$backup/config.env"
 systemctl is-active --quiet rsyslog-web && was_active=1
 echo 'Stoppe Webapp für eine konsistente Datenbanksicherung …'
 systemctl stop rsyslog-web
-echo 'Sichere Datenbank …'
-# The stopped database, including WAL files, is copied consistently.
-if ! cp -a /var/lib/rsyslog-web "$backup/data"; then
-    ((was_active == 0)) || systemctl start rsyslog-web
-    exit 1
+# Fold WAL into main database before measuring/copying to minimize backup size
+"$app/.venv/bin/python" -c "import sqlite3; c=sqlite3.connect('/var/lib/rsyslog-web/syslog.db'); c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()" 2>/dev/null || true
+data_kb=$(du -sk /var/lib/rsyslog-web 2>/dev/null | awk '{print $1}')
+data_kb=${data_kb:-0}
+backup_avail_kb=$(df -Pk "$backup_parent" 2>/dev/null | awk 'NR==2 {print $4}')
+backup_avail_kb=${backup_avail_kb:-0}
+tmp_avail_kb=$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')
+tmp_avail_kb=${tmp_avail_kb:-0}
+if (( backup_avail_kb > data_kb + 65536 )); then
+    echo 'Sichere Datenbank …'
+    if ! cp -a /var/lib/rsyslog-web "$backup/data"; then
+        ((was_active == 0)) || systemctl start rsyslog-web
+        exit 1
+    fi
+elif (( tmp_avail_kb > data_kb + 262144 )); then
+    echo 'Wenig Platz auf Hauptpartition: Sichere Datenbank temporär in /tmp …'
+    tmp_db_backup=$(mktemp -d /tmp/rsyslog-web-dbbackup.XXXXXX)
+    chmod 0700 "$tmp_db_backup"
+    if ! cp -a /var/lib/rsyslog-web "$tmp_db_backup/data"; then
+        ((was_active == 0)) || systemctl start rsyslog-web
+        exit 1
+    fi
+else
+    echo 'Hinweis: Datenbank ist größer als der freie Speicherplatz – überspringe Vollkopie der Datenbank, sichere Programmstand & Konfiguration.'
 fi
 progress installing
 echo 'Wechsle auf die vorbereitete Revision …'
@@ -144,7 +177,7 @@ if ':' in host:
 url = f"http://{host}:{int(settings.get('WEB_PORT', '8000'))}/api/version"
 expected = Path('/opt/rsyslog-web/REVISION').read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-for _ in range(30):
+for _ in range(90):
     try:
         with opener.open(url, timeout=2) as response:
             version = json.load(response)
@@ -162,8 +195,8 @@ progress complete
 echo "Sicherung der bisherigen Installation: $backup"
 # Prune older backups, keeping only the latest backup to conserve disk space
 backup_dir=$(dirname "$backup")
-find "$backup_dir" -maxdepth 1 -name 'rsyslog-web-*' -type d | sort -r | tail -n +2 | while read -r old_b; do
-    if [[ -n "$old_b" && "$old_b" != "$backup" ]]; then
-        rm -rf "$old_b"
+for old_b in "$backup_dir"/rsyslog-web-*; do
+    if [[ -d "$old_b" && "$old_b" != "$backup" ]]; then
+        rm -rf "$old_b" || true
     fi
 done
