@@ -132,7 +132,7 @@ backup_avail_kb=$(df -Pk "$backup_parent" 2>/dev/null | awk 'NR==2 {print $4}')
 backup_avail_kb=${backup_avail_kb:-0}
 tmp_avail_kb=$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')
 tmp_avail_kb=${tmp_avail_kb:-0}
-if (( backup_avail_kb > data_kb + 65536 )); then
+if (( backup_avail_kb > data_kb + 1572864 )); then
     echo 'Sichere Datenbank …'
     if ! cp -a /var/lib/rsyslog-web "$backup/data"; then
         ((was_active == 0)) || systemctl start rsyslog-web

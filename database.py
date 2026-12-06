@@ -117,20 +117,29 @@ def _install_log_counter_triggers(conn: sqlite3.Connection) -> None:
 
 
 def rebuild_log_counters(conn: Optional[sqlite3.Connection] = None) -> None:
-    """Atomically populates log_counters from logs so O(1) counts stay exact."""
+    """Populates log_counters using non-blocking covering index reads and a sub-ms write."""
     if conn is None:
         conn = get_db_connection()
+    # Read-only covering index scans outside write transaction so writers/heartbeats never block
+    all_counts = {row[0]: int(row[1]) for row in conn.execute("SELECT host, COUNT(*) FROM logs GROUP BY host") if row[0]}
+    mon_counts = {
+        row[0]: int(row[1])
+        for row in conn.execute("SELECT host, COUNT(*) FROM logs WHERE app = 'host-monitor' GROUP BY host")
+        if row[0]
+    }
+    rows_to_insert = []
+    for host, total in all_counts.items():
+        m_cnt = mon_counts.get(host, 0)
+        non_m = max(0, total - m_cnt)
+        if non_m > 0:
+            rows_to_insert.append((host, 0, non_m))
+        if m_cnt > 0:
+            rows_to_insert.append((host, 1, m_cnt))
     with conn:
         _install_log_counter_triggers(conn)
         conn.execute("DELETE FROM log_counters")
-        conn.execute(
-            """
-            INSERT INTO log_counters(host, is_monitor, cnt)
-            SELECT host, CASE WHEN app = 'host-monitor' THEN 1 ELSE 0 END AS is_m, COUNT(*)
-            FROM logs
-            GROUP BY host, is_m
-            """
-        )
+        if rows_to_insert:
+            conn.executemany("INSERT INTO log_counters(host, is_monitor, cnt) VALUES(?, ?, ?)", rows_to_insert)
         conn.execute(
             "INSERT INTO settings(key, value) VALUES('migration_log_counters_v1', 'done') "
             "ON CONFLICT(key) DO UPDATE SET value = 'done'"
@@ -502,9 +511,21 @@ def insert_log(
     clean_msg = (message or "").strip()
 
     conn = get_db_connection()
+    is_heartbeat = (clean_app == 'resource-monitor' and clean_msg == 'HEARTBEAT')
     if apply_ingestion_rules:
         from storage_policy import can_accept
         if not can_accept(conn, len((raw or clean_msg).encode('utf-8')) + len(clean_msg.encode('utf-8'))):
+            if is_heartbeat:
+                try:
+                    import time as _time
+                    with (nullcontext() if _batch else conn):
+                        conn.execute(
+                            "INSERT INTO monitored_hosts(host,last_seen,offline) VALUES(?,?,0) "
+                            "ON CONFLICT(host) DO UPDATE SET last_seen=excluded.last_seen,offline=0",
+                            (clean_host, _time.time()),
+                        )
+                except Exception:
+                    pass
             from ingestion_counters import discarded
             discarded('storage')
             return None

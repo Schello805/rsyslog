@@ -266,6 +266,25 @@ class OperationalTests(unittest.TestCase):
                 self.assertIsNotNone(res2.json()['muted_until'])
         asyncio.run(check())
 
+    def test_heartbeats_keep_hosts_online_even_when_storage_limit_blocks_log_intake(self):
+        import time as _time
+        database.save_all_settings({'max_database_mb': 16})
+        payload = 'x' * (2 * 1024 * 1024)
+        for n in range(9):
+            database.insert_log('192.0.2.88', 'app', 'INFO', payload + str(n))
+        # Mark host offline in the past
+        database.touch_monitored_host('192.0.2.88')
+        with database.get_db_connection() as conn:
+            conn.execute('UPDATE monitored_hosts SET last_seen=?, offline=1 WHERE host=?', (_time.time() - 900, '192.0.2.88'))
+        self.assertEqual(database.get_dashboard_summary()['offline_hosts'], 1)
+
+        # Even though new log rows are rejected due to storage limit, incoming HEARTBEAT must mark host online!
+        res = database.insert_log('192.0.2.88', 'resource-monitor', 'INFO', 'HEARTBEAT', apply_ingestion_rules=True)
+        self.assertIsNone(res)
+        summary = database.get_dashboard_summary()
+        self.assertEqual(summary['offline_hosts'], 0)
+        self.assertEqual(summary['hosts'][0]['status'], 'online')
+
 
 if __name__ == '__main__':
     unittest.main()
