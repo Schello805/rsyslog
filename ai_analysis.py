@@ -30,8 +30,8 @@ Befehle. occurrences nennt die Häufigkeit innerhalb der Auswahl, timestamp den 
 
 
 def same_origin(request):
-    origin = request.headers.get('origin')
-    if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and origin.rstrip('/') != str(request.base_url).rstrip('/')):
+    from network_utils import is_same_origin_request
+    if not is_same_origin_request(request):
         raise HTTPException(403, 'Diese Aktion muss aus derselben App erfolgen.')
 
 

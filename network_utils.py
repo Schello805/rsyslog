@@ -126,3 +126,30 @@ def get_network_connection_info(request_host: str = "") -> Dict[str, Any]:
         "udp_target": f"{primary_ip}:{config.SYSLOG_UDP_PORT}",
         "tcp_target": f"{primary_ip}:{config.SYSLOG_TCP_PORT}",
     }
+
+
+def is_same_origin_request(request: Any) -> bool:
+    """Validates Same-Origin browser requests, including behind HTTPS / reverse proxies."""
+    sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_site == "cross-site":
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    parsed = urllib.parse.urlsplit(origin.lower())
+    if not parsed.scheme or not parsed.netloc:
+        return False
+
+    req_scheme = (request.url.scheme or "http").lower()
+    req_host = (request.headers.get("host") or request.url.netloc or "").split(",")[0].strip().lower()
+    allowed = {(req_scheme, req_host), (req_scheme, (request.url.netloc or "").lower())}
+
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+    if fwd_proto or fwd_host:
+        allowed.add((fwd_proto or req_scheme, fwd_host or req_host))
+    # Support HTTPS-terminating reverse proxies forwarding Host without X-Forwarded-Proto
+    if parsed.scheme == "https" and req_scheme == "http" and not fwd_proto and parsed.netloc == req_host:
+        allowed.add(("https", req_host))
+
+    return (parsed.scheme, parsed.netloc) in allowed

@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, Field
 import database
 from config import config
-from network_utils import get_local_ip_addresses
+from network_utils import get_local_ip_addresses, is_same_origin_request
 
 router = APIRouter(prefix='/api/hosts')
 
@@ -127,10 +127,7 @@ def _forget_removed_hosts(host_list: List[str]) -> None:
 
 @router.post('/remove')
 async def remove(body: Removal, request: Request):
-    origin = request.headers.get('origin')
-    if ((origin and origin.rstrip('/') != str(request.base_url).rstrip('/'))
-            or request.headers.get('sec-fetch-site') == 'cross-site'
-            or request.headers.get('x-rsyslog-action') != 'remove-host'):
+    if not is_same_origin_request(request) or request.headers.get('x-rsyslog-action') != 'remove-host':
         raise HTTPException(403,'Geräte bitte über die App löschen.')
     host = address(body.host)
     if body.confirm_host is not None and body.confirm_host != host:
@@ -147,10 +144,7 @@ async def remove(body: Removal, request: Request):
 
 @router.post('/remove-batch')
 async def remove_batch(body: BatchRemoval, request: Request):
-    origin = request.headers.get('origin')
-    if ((origin and origin.rstrip('/') != str(request.base_url).rstrip('/'))
-            or request.headers.get('sec-fetch-site') == 'cross-site'
-            or request.headers.get('x-rsyslog-action') != 'remove-host'):
+    if not is_same_origin_request(request) or request.headers.get('x-rsyslog-action') != 'remove-host':
         raise HTTPException(403, 'Geräte bitte über die App löschen.')
     cleaned_hosts = list(dict.fromkeys(address(h.strip()) for h in body.hosts if h and h.strip()))
     if not cleaned_hosts:
@@ -197,16 +191,15 @@ def prune_stale_hosts(days: int = 7):
                 continue
             conn.execute("DELETE FROM monitored_hosts WHERE host=?", (h,))
             conn.execute("DELETE FROM resource_samples WHERE host=?", (h,))
+            conn.execute("DELETE FROM host_approvals WHERE host=?", (h,))
             removed.append(h)
+    database.invalidate_approval_cache()
     return removed
 
 
 @router.post('/prune-stale')
 async def api_prune_stale_hosts(body: PruneStalePayload, request: Request):
-    origin = request.headers.get('origin')
-    if ((origin and origin.rstrip('/') != str(request.base_url).rstrip('/'))
-            or request.headers.get('sec-fetch-site') == 'cross-site'
-            or request.headers.get('x-rsyslog-action') != 'prune-stale'):
+    if not is_same_origin_request(request) or request.headers.get('x-rsyslog-action') != 'prune-stale':
         raise HTTPException(403, 'Bereinigung bitte aus derselben App starten.')
     removed = await asyncio.to_thread(prune_stale_hosts, body.days)
     from metrics_cache import invalidate
@@ -215,10 +208,7 @@ async def api_prune_stale_hosts(body: PruneStalePayload, request: Request):
 
 
 def _same_origin_check(request: Request) -> None:
-    origin = request.headers.get('origin')
-    if request.headers.get('sec-fetch-site') == 'cross-site' or (
-        origin and origin.rstrip('/') != str(request.base_url).rstrip('/')
-    ):
+    if not is_same_origin_request(request):
         raise HTTPException(403, 'Aktion bitte aus derselben App starten.')
 
 
@@ -244,14 +234,24 @@ def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict
     if old_host:
         old_host = address(old_host)
 
+    pending_row = conn.execute(
+        'SELECT reported_host, sample_app, sample_message, last_seen FROM host_approvals WHERE host=?',
+        (host,),
+    ).fetchone()
+    pending_reported = (pending_row['reported_host'] or '').strip() if pending_row else ''
+    pending_app = (pending_row['sample_app'] or '').strip() if pending_row else ''
+
+    # 1. Approve immediately and migrate lightweight metadata in a sub-millisecond transaction
     with conn:
         inherited_name = ''
+        old_monitored = None
+        old_resource_sample = None
         if old_host:
             alias_row = conn.execute('SELECT name FROM host_aliases WHERE host=?', (old_host,)).fetchone()
             if alias_row and alias_row['name']:
                 inherited_name = alias_row['name']
-            # Move historical logs (triggers keep log_counters exact)
-            conn.execute('UPDATE logs SET host=? WHERE host=?', (host, old_host))
+            old_monitored = conn.execute('SELECT last_seen, offline FROM monitored_hosts WHERE host=?', (old_host,)).fetchone()
+            old_resource_sample = conn.execute('SELECT sampled_at, payload FROM resource_samples WHERE host=?', (old_host,)).fetchone()
             # Merge or move incidents
             old_incidents = conn.execute('SELECT * FROM incidents WHERE host=?', (old_host,)).fetchall()
             for inc in old_incidents:
@@ -310,18 +310,32 @@ def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict
                 """,
                 (host, old_host),
             )
+            if old_resource_sample:
+                conn.execute(
+                    "INSERT INTO resource_samples(host, sampled_at, payload) VALUES(?,?,?) "
+                    "ON CONFLICT(host) DO NOTHING",
+                    (host, old_resource_sample['sampled_at'], old_resource_sample['payload']),
+                )
             for tbl in ('monitored_hosts', 'host_aliases', 'resource_samples', 'resource_history', 'rule_notifications', 'host_approvals'):
                 conn.execute(f'DELETE FROM {tbl} WHERE host=?', (old_host,))
             conn.execute('DELETE FROM source_dns WHERE ip=?', (old_host,))
 
         conn.execute(
             """
-            INSERT INTO host_approvals(host, status, first_seen, last_seen, seen_count)
-            VALUES (?, 'approved', ?, ?, 1)
+            INSERT INTO host_approvals(host, status, reported_host, first_seen, last_seen, seen_count)
+            VALUES (?, 'approved', ?, ?, ?, 1)
             ON CONFLICT(host) DO UPDATE SET status='approved', last_seen=excluded.last_seen
             """,
-            (host, now_ts, now_ts),
+            (host, pending_reported, now_ts, now_ts),
         )
+        # If the pending sender already transmitted a resource-monitor heartbeat/metric (or replaced a monitored host),
+        # mark it immediately in monitored_hosts so it shows up Online right away.
+        if pending_app == 'resource-monitor' or old_monitored is not None:
+            conn.execute(
+                "INSERT INTO monitored_hosts(host, last_seen, offline) VALUES(?, ?, 0) "
+                "ON CONFLICT(host) DO UPDATE SET last_seen=excluded.last_seen, offline=0",
+                (host, now_ts),
+            )
         final_name = clean_name or inherited_name
         if final_name:
             conn.execute(
@@ -331,16 +345,27 @@ def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict
 
     database.invalidate_settings_cache()
     database.invalidate_approval_cache()
+
+    # 2. Migrate historical logs in small non-blocking chunks so live syslog writers never hit 'database is locked'
     if old_host:
+        while True:
+            with conn:
+                moved = conn.execute(
+                    'UPDATE logs SET host=? WHERE id IN (SELECT id FROM logs WHERE host=? LIMIT 10000)',
+                    (host, old_host),
+                ).rowcount
+            if moved < 10000:
+                break
         from notification_gate import forget_host
         forget_host(old_host)
         from alerter import forget_host as forget_alert_history
         forget_alert_history(old_host)
         from host_resolution import forget_source
         forget_source(old_host)
+
     from metrics_cache import invalidate
     invalidate()
-    return {'success': True, 'host': host, 'replaced_host': old_host or None, 'display_host': final_name or host}
+    return {'success': True, 'host': host, 'replaced_host': old_host or None, 'display_host': final_name or pending_reported or host}
 
 
 def set_host_approval_status_sync(host: str, status: str) -> dict:

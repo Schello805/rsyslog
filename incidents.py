@@ -137,8 +137,8 @@ class State(BaseModel):
 async def change(fingerprint:str, body:State, request:Request):
     from database import get_db_connection
     from metrics_cache import invalidate
-    origin=request.headers.get('origin')
-    if request.headers.get('sec-fetch-site')=='cross-site' or (origin and origin.rstrip('/')!=str(request.base_url).rstrip('/')):
+    from network_utils import is_same_origin_request
+    if not is_same_origin_request(request):
         raise HTTPException(403,'Vorfälle bitte aus derselben App bearbeiten.')
     conn=get_db_connection()
     now_iso=datetime.now(timezone.utc).isoformat()

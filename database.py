@@ -1303,7 +1303,13 @@ def get_filter_options() -> Dict[str, Any]:
     """Returns distinct hosts and applications for UI dropdown filters using fast Index Skip Scan."""
     conn = get_db_connection()
 
-    hosts = get_distinct_hosts(conn)
+    hosts_list = get_distinct_hosts(conn)
+    seen_hosts = set(hosts_list)
+    for row in conn.execute("SELECT host FROM host_approvals WHERE status='approved' ORDER BY host ASC"):
+        if row['host'] and row['host'] not in seen_hosts:
+            seen_hosts.add(row['host'])
+            hosts_list.append(row['host'])
+    hosts = hosts_list
     apps = get_distinct_apps(conn)
 
     labels = {host: f'Nicht zugeordnet · {host}' for host in hosts if is_unassigned_syslog_host(host)}
@@ -1439,12 +1445,31 @@ def get_dashboard_summary():
         host = hosts.setdefault(heartbeat['host'], dict(host=heartbeat['host'], log_count=0, last_message=None, recent=0, errors_24h=0))
         host['heartbeat_last_seen'] = heartbeat['last_seen']
         host['status'] = 'offline' if now - heartbeat['last_seen'] > 300 else 'online'
+    for approved in conn.execute("SELECT host, reported_host, last_seen FROM host_approvals WHERE status='approved'"):
+        ahost = approved['host']
+        if not is_source_ip(ahost):
+            continue
+        last_ts = float(approved['last_seen'] or 0)
+        iso_last = datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat() if last_ts > 0 else None
+        hosts.setdefault(
+            ahost,
+            dict(
+                host=ahost,
+                log_count=0,
+                last_message=iso_last,
+                last_activity=last_ts if last_ts > 0 else None,
+                recent=int(last_ts > 0 and (now - last_ts) <= 900),
+                errors_24h=0,
+            ),
+        )
     for host in hosts.values():
         host.setdefault('heartbeat_last_seen', None)
         host.setdefault('status', 'syslog')
     aliases = get_host_aliases()
     dns_names = {row['ip']: row['name'] for row in conn.execute('SELECT ip,name FROM source_dns')}
-    reported_names = get_reported_source_names()
+    reported_names = dict(get_reported_source_names())
+    for approved in conn.execute("SELECT host, reported_host FROM host_approvals WHERE status='approved' AND reported_host <> ''"):
+        reported_names.setdefault(approved['host'], approved['reported_host'])
     explicit_names = {row['host'] for row in conn.execute('SELECT host FROM host_aliases')}
     from host_resolution import source_names
     explicit_names.update(source_names())
@@ -1557,7 +1582,11 @@ def get_reported_source_names():
 
 def get_host_aliases():
     conn = get_db_connection()
-    names = get_reported_source_names()
+    names = {
+        row['host']: row['reported_host']
+        for row in conn.execute("SELECT host, reported_host FROM host_approvals WHERE status='approved' AND reported_host <> ''")
+    }
+    names.update(get_reported_source_names())
     names.update({row['ip']: row['name'] for row in conn.execute('SELECT ip,name FROM source_dns')})
     try:
         configured = json.loads(get_setting('syslog_source_names', '{}'))

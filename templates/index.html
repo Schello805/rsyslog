@@ -1262,7 +1262,7 @@
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.detail || 'Einstellung konnte nicht gespeichert werden.');
                 clearDashboardSnapshot();
-                await fetchStats({ force: true, wake: true });
+                await fetchStats({ force: true, wake: true, replaceInFlight: true });
                 showToast(checked ? 'Bestätigung für neue Absender aktiviert (bestehende Geräte bleiben freigegeben).' : 'Automatische Aufnahme neuer Absender wieder aktiviert.', 'success');
             } catch (err) {
                 if (checkbox) checkbox.checked = !checked;
@@ -1290,29 +1290,65 @@
             return matches[0].host;
         }
 
+        async function readJsonSafe(res) {
+            try {
+                return await res.json();
+            } catch (_) {
+                return {};
+            }
+        }
+
         async function approvePendingHost(hostIp, nameVal, replaceVal, submitBtn) {
-            if (submitBtn) submitBtn.disabled = true;
+            const origLabel = submitBtn ? submitBtn.textContent : 'Gerät akzeptieren';
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Wird eingebunden …';
+            }
             try {
                 const res = await fetch('/api/hosts/approve', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ host: hostIp, name: nameVal.trim(), replace_host: replaceVal }),
                 });
-                const data = await res.json();
-                if (!res.ok || !data.success) throw new Error(data.detail || 'Freigabe fehlgeschlagen');
+                const data = await readJsonSafe(res);
+                if (!res.ok || !data.success) {
+                    throw new Error(data.detail || `Freigabe fehlgeschlagen (HTTP ${res.status})`);
+                }
+                const disp = data.display_host || nameVal.trim() || hostIp;
+                hostLabels[hostIp] = disp;
+                if (data.replaced_host) {
+                    cachedDeviceHosts = cachedDeviceHosts.filter(h => h.host !== data.replaced_host);
+                }
+                if (!cachedDeviceHosts.some(h => h.host === hostIp)) {
+                    cachedDeviceHosts.unshift({
+                        host: hostIp,
+                        source_ip: hostIp,
+                        display_host: disp,
+                        status: 'syslog',
+                        recent: 1,
+                        log_count: 0,
+                        errors_24h: 0,
+                        last_message: new Date().toISOString(),
+                        last_activity: Date.now() / 1000,
+                    });
+                }
+                renderDeviceTable();
                 lastPendingHostsSignature = '';
                 clearDashboardSnapshot();
-                await fetchStats({ force: true, wake: true });
+                await fetchStats({ force: true, wake: true, replaceInFlight: true });
                 await fetchFilters();
                 showToast(
                     data.replaced_host
-                        ? `Gerät ${data.display_host} (${hostIp}) freigegeben – Daten von ${data.replaced_host} übernommen.`
-                        : `Gerät ${data.display_host} (${hostIp}) freigegeben.`,
+                        ? `Gerät ${disp} (${hostIp}) freigegeben – Daten von ${data.replaced_host} übernommen.`
+                        : `Gerät ${disp} (${hostIp}) freigegeben und eingebunden.`,
                     'success'
                 );
             } catch (err) {
                 showToast(err.message || 'Fehler bei der Freigabe', 'error');
-                if (submitBtn) submitBtn.disabled = false;
+                if (submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = origLabel;
+                }
             }
         }
 
@@ -1324,11 +1360,11 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ host: hostIp }),
                 });
-                const data = await res.json();
-                if (!res.ok || !data.success) throw new Error(data.detail || 'Blockieren fehlgeschlagen');
+                const data = await readJsonSafe(res);
+                if (!res.ok || !data.success) throw new Error(data.detail || `Blockieren fehlgeschlagen (HTTP ${res.status})`);
                 lastPendingHostsSignature = '';
                 clearDashboardSnapshot();
-                await fetchStats({ force: true, wake: true });
+                await fetchStats({ force: true, wake: true, replaceInFlight: true });
                 showToast(`Absender ${hostIp} blockiert.`, 'info');
             } catch (err) {
                 showToast(err.message || 'Fehler beim Blockieren', 'error');
@@ -1344,10 +1380,10 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ host: hostIp }),
                 });
-                const data = await res.json();
-                if (!res.ok || !data.success) throw new Error(data.detail || 'Aufheben der Sperre fehlgeschlagen');
+                const data = await readJsonSafe(res);
+                if (!res.ok || !data.success) throw new Error(data.detail || `Aufheben der Sperre fehlgeschlagen (HTTP ${res.status})`);
                 clearDashboardSnapshot();
-                await fetchStats({ force: true, wake: true });
+                await fetchStats({ force: true, wake: true, replaceInFlight: true });
                 showToast(`Sperre für ${hostIp} aufgehoben.`, 'success');
             } catch (err) {
                 showToast(err.message || 'Fehler beim Aufheben der Sperre', 'error');
@@ -1371,7 +1407,7 @@
                 : `${pendingHosts.length} neue unbekannte Geräte warten auf deine Entscheidung`;
 
             const sig = pendingHosts.map(p => p.host).join(',');
-            if (panel.contains(document.activeElement) && sig === lastPendingHostsSignature) {
+            if (sig === lastPendingHostsSignature && list.childElementCount > 0) {
                 for (const item of pendingHosts) {
                     const metaEl = panel.querySelector(`[data-pending-meta="${CSS.escape(item.host)}"]`);
                     if (metaEl) {
@@ -2209,14 +2245,14 @@
             for (const id of ['overview-attention','overview-latest','overview-devices']) document.getElementById(id).replaceChildren();
             document.getElementById('dashboard-updated').textContent = 'Logs gelöscht · Überblick wird neu geladen …';
         }
-        async function fetchStats({ force = false, wake = false } = {}) {
+        async function fetchStats({ force = false, wake = false, replaceInFlight = false } = {}) {
             if (document.hidden || !['overview', 'devices'].includes(activeWorkflow())) return;
             const now = Date.now();
             const staleActive = dashboardRequestController && (now - dashboardRequestStartedAt > 30000);
             const preSleepActive = wake && dashboardRequestController && (dashboardRequestStartedAt <= lastSleepOrHideAt);
             if (dashboardRequestController) {
-                // Never abort a young, actively running post-wake request (e.g. on focus/pageshow).
-                if (!staleActive && !preSleepActive) return;
+                // Never abort a young, actively running post-wake request unless an explicit mutation requires fresh state.
+                if (!replaceInFlight && !staleActive && !preSleepActive) return;
                 dashboardRequestController.abort();
                 dashboardRequestController = null;
             }
@@ -2740,7 +2776,7 @@
             saveExcludedHosts();
             if (removedSet.has(document.getElementById('filter-host').value)) document.getElementById('filter-host').value = 'ALL';
             renderDeviceTable(); clearDashboardSnapshot();
-            updateHostNameButton(); fetchStats({ force: true, wake: true }); fetchFilters();
+            updateHostNameButton(); fetchStats({ force: true, wake: true, replaceInFlight: true }); fetchFilters();
             showToast(removedList.length > 1 ? `${removedList.length} Geräte samt Daten entfernt.` : 'Gerät und zugehörige Daten entfernt.', 'success');
         });
         window.addEventListener('hashchange', showWorkflow);

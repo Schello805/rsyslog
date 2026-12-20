@@ -58,7 +58,7 @@ from syslog_server import (
 from log_writer import writer as log_writer
 from metrics_cache import snapshot, invalidate as invalidate_metrics
 from version import get_version_info
-from network_utils import get_network_connection_info
+from network_utils import get_network_connection_info, is_same_origin_request
 from system_metrics import collect_system_metrics
 
 # Setup logging
@@ -242,10 +242,7 @@ SECRET_MASK = "********"
 
 
 def require_same_origin(request: Request, message: str = "Aktion bitte aus derselben App starten.") -> None:
-    origin = request.headers.get("origin")
-    if request.headers.get("sec-fetch-site") == "cross-site" or (
-        origin and origin.rstrip("/") != str(request.base_url).rstrip("/")
-    ):
+    if not is_same_origin_request(request):
         raise HTTPException(403, message)
 
 
@@ -615,9 +612,7 @@ class CleanupPayload(BaseModel):
 
 @app.post("/api/database/cleanup")
 async def api_database_cleanup(body: CleanupPayload, request: Request):
-    origin = request.headers.get('origin')
-    if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and origin.rstrip('/') != str(request.base_url).rstrip('/')):
-        raise HTTPException(403, 'Bereinigung bitte aus derselben App starten.')
+    require_same_origin(request, 'Bereinigung bitte aus derselben App starten.')
     def clean():
         from storage_policy import trim_database, status
         from database import delete_logs_older_than, count_logs_older_than
@@ -638,9 +633,7 @@ async def api_database_cleanup(body: CleanupPayload, request: Request):
 @app.post("/api/database/vacuum")
 async def api_database_vacuum(request: Request):
     """Compacts the SQLite database and releases unallocated pages back to the filesystem."""
-    origin = request.headers.get('origin')
-    if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and origin.rstrip('/') != str(request.base_url).rstrip('/')):
-        raise HTTPException(403, 'Operation bitte aus derselben App starten.')
+    require_same_origin(request, 'Operation bitte aus derselben App starten.')
     def do_vacuum():
         from database import get_db_connection, close_db_connection
         import shutil

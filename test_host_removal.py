@@ -201,5 +201,54 @@ class HostRemovalTests(unittest.TestCase):
                 self.assertEqual([p['host'] for p in database.get_dashboard_summary()['pending_hosts']], ['192.0.2.99'])
         asyncio.run(check())
 
+    def test_approving_new_device_without_replacement_shows_immediately_and_works_behind_https_proxy(self):
+        database.save_all_settings({'require_host_approval': True})
+        # Brand-new LXC sends a HEARTBEAT while still unapproved
+        self.assertIsNone(database.insert_log(
+            '192.0.2.177', 'resource-monitor', 'INFO', 'HEARTBEAT',
+            metadata={'source_ip': '192.0.2.177', 'reported_host': 'lxc-paperless'},
+            apply_ingestion_rules=True,
+        ))
+        # Another brand-new device sends a single syslog message while unapproved
+        self.assertIsNone(database.insert_log(
+            '192.0.2.178', 'sshd', 'INFO', 'Server listening on 0.0.0.0 port 22.',
+            metadata={'source_ip': '192.0.2.178', 'reported_host': 'lxc-vaultwarden'},
+            apply_ingestion_rules=True,
+        ))
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test') as client:
+                # 1. Behind HTTPS reverse proxy WITH X-Forwarded-Proto
+                r1 = await client.post(
+                    '/api/hosts/approve',
+                    json={'host': '192.0.2.177', 'name': 'lxc-paperless', 'replace_host': ''},
+                    headers={'Origin': 'https://rsyslog.lan', 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'rsyslog.lan'},
+                )
+                self.assertEqual(r1.status_code, 200)
+
+                # 2. Behind HTTPS reverse proxy forwarding Host WITHOUT X-Forwarded-Proto
+                r2 = await client.post(
+                    '/api/hosts/approve',
+                    json={'host': '192.0.2.178', 'name': '', 'replace_host': ''},
+                    headers={'Origin': 'https://test', 'Host': 'test'},
+                )
+                self.assertEqual(r2.status_code, 200)
+
+                # Both newly approved devices appear IMMEDIATELY in get_dashboard_summary()['hosts'] and get_filter_options()
+                # even before their next syslog packet arrives!
+                summary = database.get_dashboard_summary()
+                hosts_by_ip = {h['host']: h for h in summary['hosts']}
+                self.assertIn('192.0.2.177', hosts_by_ip)
+                self.assertEqual(hosts_by_ip['192.0.2.177']['status'], 'online')
+                self.assertEqual(hosts_by_ip['192.0.2.177']['display_host'], 'lxc-paperless')
+
+                self.assertIn('192.0.2.178', hosts_by_ip)
+                self.assertEqual(hosts_by_ip['192.0.2.178']['display_host'], 'lxc-vaultwarden')
+
+                filter_hosts = database.get_filter_options()['hosts']
+                self.assertIn('192.0.2.177', filter_hosts)
+                self.assertIn('192.0.2.178', filter_hosts)
+        asyncio.run(check())
+
 
 if __name__ == '__main__':unittest.main()
