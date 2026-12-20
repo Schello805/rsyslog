@@ -188,7 +188,7 @@
         <section id="pending-hosts-panel" hidden class="bg-amber-50/70 border border-amber-300 rounded-2xl p-4 space-y-3">
             <div>
                 <h2 id="pending-hosts-title" class="text-sm font-semibold text-amber-950">Neue unbekannte Geräte warten auf Freigabe</h2>
-                <p class="text-xs text-amber-900 mt-1">Diese Quell-IPs haben Meldungen oder Lebenszeichen gesendet, sind aber noch nicht freigegeben. Hat ein bestehender LXC-Container oder Server eine neue IP erhalten, wähle unten einfach das alte Gerät aus – Logs, Vorfälle, Regeln und Name werden automatisch übernommen.</p>
+                <p class="text-xs text-amber-900 mt-1">Diese Quell-IPs haben Meldungen oder Lebenszeichen gesendet, sind aber noch nicht freigegeben. Hat ein bestehender LXC-Container oder Server eine neue IP erhalten, wähle unten einfach das alte Gerät aus – Logs, Vorfälle, Regeln und Name werden automatisch übernommen. Vorschläge ohne neue Meldungen laufen nach 7 Tagen automatisch ab.</p>
             </div>
             <div id="pending-hosts-list" class="space-y-3"></div>
         </section>
@@ -1409,6 +1409,26 @@
             }
         }
 
+        async function dismissPendingHost(hostIp, btn) {
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/api/hosts/dismiss', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ host: hostIp }),
+                });
+                const data = await readJsonSafe(res);
+                if (!res.ok || !data.success) throw new Error(data.detail || `Verwerfen fehlgeschlagen (HTTP ${res.status})`);
+                removePendingCardImmediate(hostIp, btn);
+                showToast(`Vorschlag für ${hostIp} verworfen (fragt bei erneuter Meldung wieder nach).`, 'info');
+                clearDashboardSnapshot();
+                fetchStats({ force: true, wake: true, replaceInFlight: true });
+            } catch (err) {
+                showToast(err.message || 'Fehler beim Verwerfen', 'error');
+                if (btn) btn.disabled = false;
+            }
+        }
+
         async function rejectPendingHost(hostIp, btn) {
             if (btn) btn.disabled = true;
             try {
@@ -1586,12 +1606,18 @@
                 approveBtn.type = 'submit';
                 approveBtn.className = 'px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold transition';
                 approveBtn.textContent = 'Gerät akzeptieren';
+                const dismissBtn = document.createElement('button');
+                dismissBtn.type = 'button';
+                dismissBtn.className = 'px-3 py-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 text-xs font-medium transition';
+                dismissBtn.textContent = 'Verwerfen';
+                dismissBtn.title = 'Vorschlag ohne Sperre ausblenden (fragt nur erneut, falls das Gerät wieder sendet)';
+                dismissBtn.addEventListener('click', () => dismissPendingHost(item.host, dismissBtn));
                 const rejectBtn = document.createElement('button');
                 rejectBtn.type = 'button';
                 rejectBtn.className = 'px-3 py-2 rounded-lg bg-white hover:bg-rose-50 border border-rose-300 text-rose-700 text-xs font-medium transition';
                 rejectBtn.textContent = 'Blockieren';
                 rejectBtn.addEventListener('click', () => rejectPendingHost(item.host, rejectBtn));
-                actions.append(approveBtn, rejectBtn);
+                actions.append(approveBtn, dismissBtn, rejectBtn);
 
                 form.addEventListener('submit', (e) => {
                     e.preventDefault();

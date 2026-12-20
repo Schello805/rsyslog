@@ -454,6 +454,8 @@ def set_host_approval_status_sync(host: str, status: str) -> dict:
     with conn:
         if status == 'unblock':
             conn.execute("DELETE FROM host_approvals WHERE host=? AND status='rejected'", (host,))
+        elif status == 'dismiss':
+            conn.execute("DELETE FROM host_approvals WHERE host=? AND status='pending'", (host,))
         else:
             conn.execute(
                 """
@@ -483,6 +485,13 @@ async def api_reject_host(body: HostDecisionPayload, request: Request):
     _same_origin_check(request)
     host = address(body.host.strip())
     return await asyncio.to_thread(set_host_approval_status_sync, host, 'rejected')
+
+
+@router.post('/dismiss')
+async def api_dismiss_host(body: HostDecisionPayload, request: Request):
+    _same_origin_check(request)
+    host = address(body.host.strip())
+    return await asyncio.to_thread(set_host_approval_status_sync, host, 'dismiss')
 
 
 @router.post('/unblock')

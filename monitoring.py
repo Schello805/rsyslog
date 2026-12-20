@@ -22,6 +22,7 @@ async def maintenance():
         # Status/DNS failures must not skip retention or storage enforcement.
         try:
             await asyncio.to_thread(database.mark_offline_hosts)
+            await asyncio.to_thread(database.expire_stale_pending_hosts)
         except Exception:
             logger.exception('Host status update failed')
         try:

@@ -284,5 +284,44 @@ class HostRemovalTests(unittest.TestCase):
             self.assertEqual(database.get_logs(host='192.0.2.210')[1], 5501)
         asyncio.run(check())
 
+    def test_dismiss_pending_host_and_auto_expire_after_7_days(self):
+        import time as _time
+        database.save_all_settings({'require_host_approval': True})
+        for ip in ('192.0.2.140', '192.0.2.141', '192.0.2.142'):
+            self.assertIsNone(database.insert_log(
+                ip, 'systemd', 'INFO', 'booted',
+                metadata={'source_ip': ip, 'reported_host': f'ct-{ip}'},
+                apply_ingestion_rules=True,
+            ))
+
+        # Backdate 192.0.2.142 beyond 7 days -> must auto-expire without affecting 140/141
+        conn = database.get_db_connection()
+        with conn:
+            conn.execute("UPDATE host_approvals SET last_seen=? WHERE host='192.0.2.142'", (_time.time() - 8 * 86400,))
+
+        summary = database.get_dashboard_summary()
+        self.assertEqual({p['host'] for p in summary['pending_hosts']}, {'192.0.2.140', '192.0.2.141'})
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test') as client:
+                # Dismissing 192.0.2.140 removes it from pending WITHOUT adding it to rejected_hosts
+                res = await client.post('/api/hosts/dismiss', json={'host': '192.0.2.140'})
+                self.assertEqual(res.status_code, 200)
+                dash = database.get_dashboard_summary()
+                self.assertEqual([p['host'] for p in dash['pending_hosts']], ['192.0.2.141'])
+                self.assertEqual(dash['rejected_hosts'], [])
+
+                # If 192.0.2.140 sends traffic again later, it prompts again cleanly
+                self.assertIsNone(database.insert_log(
+                    '192.0.2.140', 'systemd', 'INFO', 'booted again',
+                    metadata={'source_ip': '192.0.2.140', 'reported_host': 'ct-140'},
+                    apply_ingestion_rules=True,
+                ))
+                self.assertEqual(
+                    {p['host'] for p in database.get_dashboard_summary()['pending_hosts']},
+                    {'192.0.2.140', '192.0.2.141'},
+                )
+        asyncio.run(check())
+
 
 if __name__ == '__main__':unittest.main()

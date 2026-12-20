@@ -89,6 +89,30 @@ def invalidate_approval_cache() -> None:
         _pending_touch_ts.clear()
 
 
+PENDING_APPROVAL_TTL_DAYS = 7
+
+
+def expire_stale_pending_hosts(days: int = PENDING_APPROVAL_TTL_DAYS) -> int:
+    """Deletes unapproved pending suggestions that have not sent any traffic for `days` days."""
+    import time as _time
+    cutoff = _time.time() - max(1, int(days)) * 86400
+    conn = get_db_connection()
+    has_expired = conn.execute(
+        "SELECT 1 FROM host_approvals WHERE status='pending' AND last_seen < ? LIMIT 1",
+        (cutoff,),
+    ).fetchone()
+    if not has_expired:
+        return 0
+    with conn:
+        removed = conn.execute(
+            "DELETE FROM host_approvals WHERE status='pending' AND last_seen < ?",
+            (cutoff,),
+        ).rowcount
+    if removed:
+        invalidate_approval_cache()
+    return removed
+
+
 def _approval_map() -> Dict[str, str]:
     db_key = str(config.DATABASE_PATH)
     with _settings_lock:
@@ -1511,6 +1535,7 @@ def get_dashboard_summary():
             entry['metadata'] = json.loads(entry['metadata'] or '{}')
         return result
     from incidents import open_count
+    expire_stale_pending_hosts()
     pending_rows = conn.execute(
         "SELECT host, reported_host, sample_app, sample_message, first_seen, last_seen, seen_count "
         "FROM host_approvals WHERE status='pending' ORDER BY last_seen DESC"
