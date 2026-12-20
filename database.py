@@ -1527,6 +1527,7 @@ def get_dashboard_summary():
     ]
     req_approval = str(get_setting("require_host_approval", "false")).lower() in ("true", "1", "yes", "on")
     from fleet_insights import get_lifecycle_summary
+    from host_management import get_active_migrations
     from metrics_cache import snapshot as _snap
     lifecycle = _snap("lifecycle_events", 30, lambda: get_lifecycle_summary(conn, aliases, hours=24, limit=12))
     return dict(**totals, open_incidents=open_count(), hosts=devices, unassigned_hosts=unassigned, known_hosts=len(devices),
@@ -1534,6 +1535,7 @@ def get_dashboard_summary():
         heartbeat_hosts=sum(host['heartbeat_last_seen'] is not None for host in devices),
         offline_hosts=sum(host['status']=='offline' for host in devices),
         pending_hosts=pending_hosts, rejected_hosts=rejected_hosts, require_host_approval=req_approval,
+        host_migrations=get_active_migrations(),
         lifecycle=lifecycle,
         latest=entries(), attention=entries(f"AND {recent}", prioritize=True, min_id=min_recent_id))
 

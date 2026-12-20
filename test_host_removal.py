@@ -250,5 +250,39 @@ class HostRemovalTests(unittest.TestCase):
                 self.assertIn('192.0.2.178', filter_hosts)
         asyncio.run(check())
 
+    def test_large_host_ip_migration_returns_immediately_and_finishes_in_background(self):
+        import time as _time
+        conn = database.get_db_connection()
+        with conn:
+            conn.executemany(
+                "INSERT INTO logs(timestamp, received_at, host, app, level, facility, message) VALUES (?,?,?,?,?,?,?)",
+                [('2026-12-20T10:00:00Z', '2026-12-20T10:00:00Z', '192.0.2.10', 'app', 'INFO', 'user', f'msg-{i}') for i in range(5500)],
+            )
+        database.save_all_settings({'require_host_approval': True})
+        self.assertIsNone(database.insert_log(
+            '192.0.2.210', 'app', 'INFO', 'new ip',
+            metadata={'source_ip': '192.0.2.210', 'reported_host': 'Name 192.0.2.10'},
+            apply_ingestion_rules=True,
+        ))
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test') as client:
+                res = await client.post('/api/hosts/approve', json={
+                    'host': '192.0.2.210',
+                    'name': 'Name 192.0.2.10',
+                    'replace_host': '192.0.2.10',
+                })
+                self.assertEqual(res.status_code, 200)
+                payload = res.json()
+                self.assertGreater(payload['migration_pending_logs'], 5000)
+
+            deadline = _time.time() + 5.0
+            while hosts.get_active_migrations() and _time.time() < deadline:
+                _time.sleep(0.05)
+            self.assertEqual(hosts.get_active_migrations(), [])
+            self.assertEqual(database.get_logs(host='192.0.2.10')[1], 0)
+            self.assertEqual(database.get_logs(host='192.0.2.210')[1], 5501)
+        asyncio.run(check())
+
 
 if __name__ == '__main__':unittest.main()

@@ -192,6 +192,7 @@
             </div>
             <div id="pending-hosts-list" class="space-y-3"></div>
         </section>
+        <div id="host-migration-banner" hidden role="status" class="bg-sky-50 border border-sky-200 rounded-xl px-4 py-3 text-xs text-sky-900 font-medium"></div>
         <section class="bg-white border border-slate-200 rounded-2xl p-4 mb-6">
             <div class="flex flex-wrap items-start justify-between gap-3">
                 <div>
@@ -1278,16 +1279,49 @@
                 .filter(Boolean)
                 .map(v => String(v).trim().toLocaleLowerCase('de'));
             if (!candidateNames.length) return '';
+            // Only auto-preselect OFFLINE devices so an active online host is never accidentally replaced
             const matches = knownHosts.filter(h => {
-                if (h.host === pendingItem.host) return false;
+                if (h.host === pendingItem.host || h.status !== 'offline') return false;
                 const hNames = [h.display_host, h.dns_name, hostLabels[h.host]]
                     .filter(Boolean)
                     .map(v => String(v).trim().toLocaleLowerCase('de'));
                 return candidateNames.some(cn => hNames.some(hn => hn === cn || hn.split('.')[0] === cn.split('.')[0]));
             });
-            if (!matches.length) return '';
-            matches.sort((a, b) => (a.status === 'offline' ? 0 : 1) - (b.status === 'offline' ? 0 : 1));
-            return matches[0].host;
+            return matches.length ? matches[0].host : '';
+        }
+
+        function renderHostMigrations(migrations) {
+            const banner = document.getElementById('host-migration-banner');
+            if (!banner) return;
+            const list = Array.isArray(migrations) ? migrations : [];
+            banner.hidden = list.length === 0;
+            if (!list.length) {
+                banner.textContent = '';
+                return;
+            }
+            banner.textContent = list.map(m => {
+                const moved = Number(m.moved || 0);
+                const total = Math.max(1, Number(m.total || 0));
+                const pct = Math.min(99, Math.round((moved / total) * 100));
+                return `🔄 Übertrage historische Logs für ${m.display_host || m.new_host} (${m.old_host} → ${m.new_host}): ${moved.toLocaleString('de-DE')} / ${total.toLocaleString('de-DE')} Logs (${pct} %) …`;
+            }).join(' · ');
+        }
+
+        function removePendingCardImmediate(hostIp, submitOrRejectBtn) {
+            const card = submitOrRejectBtn?.closest('form');
+            if (card) card.remove();
+            if (lastDashboardData && Array.isArray(lastDashboardData.pending_hosts)) {
+                lastDashboardData.pending_hosts = lastDashboardData.pending_hosts.filter(p => p.host !== hostIp);
+            }
+            const list = document.getElementById('pending-hosts-list');
+            const panel = document.getElementById('pending-hosts-panel');
+            const remaining = list ? list.childElementCount : 0;
+            if (panel && remaining === 0) panel.hidden = true;
+            const pendingBadge = document.getElementById('pending-hosts-badge');
+            if (pendingBadge) pendingBadge.textContent = remaining ? `(${remaining} neu)` : '';
+            const overviewPending = document.getElementById('overview-pending-hosts');
+            if (overviewPending && remaining === 0) overviewPending.hidden = true;
+            lastPendingHostsSignature = '';
         }
 
         async function readJsonSafe(res) {
@@ -1304,11 +1338,18 @@
                 submitBtn.disabled = true;
                 submitBtn.textContent = 'Wird eingebunden …';
             }
+            const ctrl = new AbortController();
+            let timedOut = false;
+            const timer = setTimeout(() => {
+                timedOut = true;
+                ctrl.abort(new DOMException('Zeitüberschreitung bei der Freigabe', 'TimeoutError'));
+            }, 15000);
             try {
                 const res = await fetch('/api/hosts/approve', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ host: hostIp, name: nameVal.trim(), replace_host: replaceVal }),
+                    signal: ctrl.signal,
                 });
                 const data = await readJsonSafe(res);
                 if (!res.ok || !data.success) {
@@ -1316,6 +1357,7 @@
                 }
                 const disp = data.display_host || nameVal.trim() || hostIp;
                 hostLabels[hostIp] = disp;
+                removePendingCardImmediate(hostIp, submitBtn);
                 if (data.replaced_host) {
                     cachedDeviceHosts = cachedDeviceHosts.filter(h => h.host !== data.replaced_host);
                 }
@@ -1333,22 +1375,37 @@
                     });
                 }
                 renderDeviceTable();
-                lastPendingHostsSignature = '';
-                clearDashboardSnapshot();
-                await fetchStats({ force: true, wake: true, replaceInFlight: true });
-                await fetchFilters();
+                if (data.migration_pending_logs > 0 && data.replaced_host) {
+                    renderHostMigrations([{
+                        old_host: data.replaced_host,
+                        new_host: hostIp,
+                        display_host: disp,
+                        moved: 0,
+                        total: data.migration_pending_logs,
+                    }]);
+                }
                 showToast(
-                    data.replaced_host
-                        ? `Gerät ${disp} (${hostIp}) freigegeben – Daten von ${data.replaced_host} übernommen.`
-                        : `Gerät ${disp} (${hostIp}) freigegeben und eingebunden.`,
+                    data.migration_pending_logs > 0
+                        ? `Gerät ${disp} (${hostIp}) eingebunden – ${Number(data.migration_pending_logs).toLocaleString('de-DE')} alte Logs werden im Hintergrund übertragen.`
+                        : data.replaced_host
+                            ? `Gerät ${disp} (${hostIp}) freigegeben – Daten von ${data.replaced_host} übernommen.`
+                            : `Gerät ${disp} (${hostIp}) freigegeben und eingebunden.`,
                     'success'
                 );
+                clearDashboardSnapshot();
+                fetchStats({ force: true, wake: true, replaceInFlight: true });
+                fetchFilters();
             } catch (err) {
-                showToast(err.message || 'Fehler bei der Freigabe', 'error');
+                const msg = timedOut
+                    ? 'Zeitüberschreitung: Server antwortet noch nicht (bitte Seite kurz neu laden oder erneut klicken).'
+                    : (err.message || 'Fehler bei der Freigabe');
+                showToast(msg, 'error');
                 if (submitBtn) {
                     submitBtn.disabled = false;
                     submitBtn.textContent = origLabel;
                 }
+            } finally {
+                clearTimeout(timer);
             }
         }
 
@@ -1362,10 +1419,10 @@
                 });
                 const data = await readJsonSafe(res);
                 if (!res.ok || !data.success) throw new Error(data.detail || `Blockieren fehlgeschlagen (HTTP ${res.status})`);
-                lastPendingHostsSignature = '';
-                clearDashboardSnapshot();
-                await fetchStats({ force: true, wake: true, replaceInFlight: true });
+                removePendingCardImmediate(hostIp, btn);
                 showToast(`Absender ${hostIp} blockiert.`, 'info');
+                clearDashboardSnapshot();
+                fetchStats({ force: true, wake: true, replaceInFlight: true });
             } catch (err) {
                 showToast(err.message || 'Fehler beim Blockieren', 'error');
                 if (btn) btn.disabled = false;
@@ -2219,6 +2276,7 @@
                 }
                 if (activeWorkflow() === 'devices') {
                     renderPendingHosts(pendingList, data.hosts || []);
+                    renderHostMigrations(data.host_migrations || []);
                     renderFleetSizingSummary(data.hosts || []);
                     renderDeviceTable(data.hosts);
                     renderUnassignedHosts(data.unassigned_hosts || []);

@@ -1,10 +1,12 @@
 """Explicit per-IP removal; never executes commands on a remote client."""
 import asyncio
 import json
+import logging
 import re
 import shlex
+import threading
 from ipaddress import ip_address
-from typing import List, Optional
+from typing import Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, Field
 import database
@@ -12,6 +14,57 @@ from config import config
 from network_utils import get_local_ip_addresses, is_same_origin_request
 
 router = APIRouter(prefix='/api/hosts')
+logger = logging.getLogger('rsyslog.hosts')
+_migration_lock = threading.Lock()
+_active_migrations: Dict[str, dict] = {}
+
+
+def get_active_migrations() -> List[dict]:
+    with _migration_lock:
+        return [dict(item) for item in _active_migrations.values()]
+
+
+def _run_background_log_migration(db_path_str: str, old_host: str, new_host: str, total_estimate: int) -> None:
+    import time
+    key = f"{old_host}->{new_host}"
+    try:
+        if str(config.DATABASE_PATH) != db_path_str:
+            return
+        conn = database.get_db_connection()
+        moved_total = 0
+        chunks = 0
+        while True:
+            if str(config.DATABASE_PATH) != db_path_str:
+                break
+            with conn:
+                moved = conn.execute(
+                    'UPDATE logs SET host=? WHERE id IN (SELECT id FROM logs WHERE host=? ORDER BY id DESC LIMIT 5000)',
+                    (new_host, old_host),
+                ).rowcount
+            moved_total += moved
+            chunks += 1
+            with _migration_lock:
+                if key in _active_migrations:
+                    _active_migrations[key]['moved'] = moved_total
+                    if moved_total > _active_migrations[key]['total']:
+                        _active_migrations[key]['total'] = moved_total
+            if chunks % 5 == 0:
+                from metrics_cache import invalidate
+                invalidate()
+            if moved < 5000:
+                break
+            time.sleep(0.03)
+    except Exception:
+        logger.exception("Background log migration %s -> %s failed", old_host, new_host)
+    finally:
+        with _migration_lock:
+            _active_migrations.pop(key, None)
+        try:
+            from metrics_cache import invalidate
+            invalidate()
+        except Exception:
+            pass
+        database.close_db_connection()
 
 
 def address(value):
@@ -346,16 +399,15 @@ def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict
     database.invalidate_settings_cache()
     database.invalidate_approval_cache()
 
-    # 2. Migrate historical logs in small non-blocking chunks so live syslog writers never hit 'database is locked'
+    # 2. Migrate historical logs: inline when <= 5,000 rows (< 10 ms), background worker with live progress when larger
+    migration_pending_logs = 0
     if old_host:
-        while True:
-            with conn:
-                moved = conn.execute(
-                    'UPDATE logs SET host=? WHERE id IN (SELECT id FROM logs WHERE host=? LIMIT 10000)',
-                    (host, old_host),
-                ).rowcount
-            if moved < 10000:
-                break
+        if database.get_setting('migration_log_counters_v1') == 'done':
+            cnt_row = conn.execute('SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host=?', (old_host,)).fetchone()
+            old_logs_est = int(cnt_row[0] or 0) if cnt_row else 0
+        else:
+            old_logs_est = conn.execute('SELECT COUNT(*) FROM (SELECT 1 FROM logs WHERE host=? LIMIT 5001)', (old_host,)).fetchone()[0]
+
         from notification_gate import forget_host
         forget_host(old_host)
         from alerter import forget_host as forget_alert_history
@@ -363,9 +415,36 @@ def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict
         from host_resolution import forget_source
         forget_source(old_host)
 
+        if old_logs_est <= 5000:
+            with conn:
+                conn.execute('UPDATE logs SET host=? WHERE host=?', (host, old_host))
+        else:
+            migration_pending_logs = old_logs_est
+            mig_key = f"{old_host}->{host}"
+            with _migration_lock:
+                _active_migrations[mig_key] = {
+                    'old_host': old_host,
+                    'new_host': host,
+                    'display_host': final_name or pending_reported or host,
+                    'moved': 0,
+                    'total': old_logs_est,
+                }
+            threading.Thread(
+                target=_run_background_log_migration,
+                args=(str(config.DATABASE_PATH), old_host, host, old_logs_est),
+                name=f"log-migrate-{old_host}",
+                daemon=True,
+            ).start()
+
     from metrics_cache import invalidate
     invalidate()
-    return {'success': True, 'host': host, 'replaced_host': old_host or None, 'display_host': final_name or pending_reported or host}
+    return {
+        'success': True,
+        'host': host,
+        'replaced_host': old_host or None,
+        'display_host': final_name or pending_reported or host,
+        'migration_pending_logs': migration_pending_logs,
+    }
 
 
 def set_host_approval_status_sync(host: str, status: str) -> dict:
