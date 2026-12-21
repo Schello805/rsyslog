@@ -1777,32 +1777,63 @@
             return hrs > 0 ? `${hrs} Std. ${mins} Min.` : `${mins} Min.`;
         }
 
-        function createMiniSparklineSvg(points) {
+        function createMiniSparklineSvg(points, stale = false) {
             if (!Array.isArray(points) || points.length < 2) return null;
             const ns = 'http://www.w3.org/2000/svg';
-            const w = 120, h = 24;
+            const w = 120, h = 14;
             const svg = document.createElementNS(ns, 'svg');
             svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
-            svg.setAttribute('width', String(w));
-            svg.setAttribute('height', String(h));
+            svg.setAttribute('preserveAspectRatio', 'none');
             svg.setAttribute('aria-hidden', 'true');
-            svg.classList.add('rounded', 'bg-slate-100/80', 'border', 'border-slate-200');
+            svg.classList.add('resource-spark-svg');
 
-            const poly = (key, stroke) => {
-                const coords = points.map((pt, idx) => {
-                    const x = (idx / (points.length - 1)) * (w - 4) + 2;
-                    const val = Math.min(100, Math.max(0, Number(pt[key]) || 0));
-                    const y = h - 2 - (val / 100) * (h - 4);
-                    return `${x.toFixed(1)},${y.toFixed(1)}`;
-                }).join(' ');
-                const line = document.createElementNS(ns, 'polyline');
-                line.setAttribute('fill', 'none');
-                line.setAttribute('stroke', stroke);
-                line.setAttribute('stroke-width', '1.6');
-                line.setAttribute('points', coords);
-                return line;
+            let peak = 0;
+            for (const pt of points) {
+                peak = Math.max(peak, Number(pt.cpu) || 0, Number(pt.ram) || 0);
+            }
+            const ceiling = Math.min(100, Math.max(40, peak * 1.15));
+
+            const base = document.createElementNS(ns, 'line');
+            base.setAttribute('x1', '0');
+            base.setAttribute('x2', String(w));
+            base.setAttribute('y1', String(h - 0.5));
+            base.setAttribute('y2', String(h - 0.5));
+            base.setAttribute('stroke', '#e8eef5');
+            base.setAttribute('stroke-width', '1');
+            base.setAttribute('vector-effect', 'non-scaling-stroke');
+            svg.append(base);
+
+            const drawSeries = (key, stroke, fillRgba) => {
+                const pts = points.map((pt, idx) => {
+                    const x = (idx / (points.length - 1)) * w;
+                    const val = Math.min(ceiling, Math.max(0, Number(pt[key]) || 0));
+                    const y = (h - 1) - (val / ceiling) * (h - 2.5);
+                    return [x, y];
+                });
+                const lineD = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+                const areaD = `${lineD} L${w},${h - 0.5} L0,${h - 0.5} Z`;
+
+                const area = document.createElementNS(ns, 'path');
+                area.setAttribute('d', areaD);
+                area.setAttribute('fill', fillRgba);
+
+                const path = document.createElementNS(ns, 'path');
+                path.setAttribute('d', lineD);
+                path.setAttribute('fill', 'none');
+                path.setAttribute('stroke', stroke);
+                path.setAttribute('stroke-width', '1.4');
+                path.setAttribute('stroke-linecap', 'round');
+                path.setAttribute('stroke-linejoin', 'round');
+                path.setAttribute('vector-effect', 'non-scaling-stroke');
+                return [area, path];
             };
-            svg.append(poly('ram', '#7c3aed'), poly('cpu', '#0284c7'));
+
+            const ramStroke = stale ? '#94a3b8' : '#8b5cf6';
+            const ramFill = stale ? 'rgba(148,163,184,0.10)' : 'rgba(139,92,246,0.10)';
+            const cpuStroke = stale ? '#64748b' : '#3b82f6';
+            const cpuFill = stale ? 'rgba(100,116,139,0.10)' : 'rgba(59,130,246,0.13)';
+
+            svg.append(...drawSeries('ram', ramStroke, ramFill), ...drawSeries('cpu', cpuStroke, cpuFill));
             return svg;
         }
 
@@ -1911,6 +1942,8 @@
             if (!dlg || !host) return;
             const title = document.getElementById('host-history-title');
             const sub = document.getElementById('host-history-sub');
+            const kpiBox = document.getElementById('host-history-kpis');
+            const readoutEl = document.getElementById('host-history-readout');
             const chartBox = document.getElementById('host-history-chart');
             const metaBox = document.getElementById('host-history-meta');
             const display = host.display_host && host.display_host !== host.host ? `${host.display_host} (${host.host})` : host.host;
@@ -1921,6 +1954,8 @@
             if (res.kernel) subParts.push(`Kernel ${res.kernel}`);
             if (typeof res.uptime_seconds === 'number') subParts.push(`Uptime ${formatUptimeShort(res.uptime_seconds)}`);
             sub.textContent = subParts.join(' · ') || `Quell-IP ${host.host}`;
+            if (kpiBox) { kpiBox.replaceChildren(); kpiBox.hidden = true; }
+            if (readoutEl) readoutEl.textContent = '';
             chartBox.innerHTML = '<p class="text-xs text-slate-500 py-8 text-center">Lade 14-Tage-Verlauf …</p>';
             metaBox.replaceChildren();
             if (res.sizing) {
@@ -1951,54 +1986,195 @@
                     chartBox.append(p);
                     return;
                 }
+
+                const fmtPct = v => `${Number(v || 0).toLocaleString('de-DE', { maximumFractionDigits: 1 })} %`;
+                if (kpiBox) {
+                    const avgOf = k => pts.reduce((acc, p) => acc + (Number(p[k]) || 0), 0) / pts.length;
+                    const maxOf = k => pts.reduce((acc, p) => Math.max(acc, Number(p[k]) || 0), 0);
+                    const cpuAvg = avgOf('cpu_avg');
+                    const cpuPeak = Math.max(maxOf('cpu_max'), maxOf('cpu_avg'));
+                    const ramAvg = avgOf('ram_avg');
+                    const ramPeak = Math.max(maxOf('ram_max'), maxOf('ram_avg'));
+                    const diskNow = Number(pts[pts.length - 1].disk_max) || 0;
+                    const diskPeak = maxOf('disk_max');
+
+                    const cards = [
+                        { label: 'CPU (14 Tage)', dot: '#3b82f6', main: `Ø ${fmtPct(cpuAvg)}`, sub: `Spitze ${fmtPct(cpuPeak)}` },
+                        { label: 'RAM (14 Tage)', dot: '#8b5cf6', main: `Ø ${fmtPct(ramAvg)}`, sub: `Spitze ${fmtPct(ramPeak)}` },
+                        { label: 'Speicherplatz', dot: '#14b8a6', main: fmtPct(diskNow), sub: `Max ${fmtPct(diskPeak)}` },
+                    ];
+                    kpiBox.replaceChildren();
+                    for (const c of cards) {
+                        const card = document.createElement('div');
+                        card.className = 'rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2';
+                        const head = document.createElement('div');
+                        head.className = 'flex items-center gap-1.5 text-[11px] text-slate-500';
+                        const dot = document.createElement('span');
+                        dot.className = 'w-2 h-2 rounded-full inline-block shrink-0';
+                        dot.style.background = c.dot;
+                        const lbl = document.createElement('span');
+                        lbl.textContent = c.label;
+                        head.append(dot, lbl);
+                        const val = document.createElement('div');
+                        val.className = 'text-sm font-semibold text-slate-800 mt-0.5 tabular-nums';
+                        val.textContent = c.main;
+                        const meta = document.createElement('div');
+                        meta.className = 'text-[11px] text-slate-500 tabular-nums';
+                        meta.textContent = c.sub;
+                        card.append(head, val, meta);
+                        kpiBox.append(card);
+                    }
+                    kpiBox.hidden = false;
+                }
+
+                const defaultHint = `${pts.length.toLocaleString('de-DE')} Stundenwerte · Maus über Grafik bewegen`;
+                if (readoutEl) readoutEl.textContent = defaultHint;
+
                 const ns = 'http://www.w3.org/2000/svg';
-                const W = 560, H = 180, padL = 32, padR = 12, padT = 12, padB = 24;
+                const W = 580, H = 196, padL = 36, padR = 14, padT = 12, padB = 24;
                 const plotW = W - padL - padR, plotH = H - padT - padB;
                 const svg = document.createElementNS(ns, 'svg');
                 svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
                 svg.setAttribute('role', 'img');
                 svg.setAttribute('aria-label', '14-Tage-Verlauf von CPU, RAM und Speicherplatz');
-                svg.classList.add('w-full', 'h-auto', 'bg-slate-50', 'border', 'border-slate-200', 'rounded-xl');
+                svg.classList.add('w-full', 'h-auto', 'block', 'select-none');
+
+                const defs = document.createElementNS(ns, 'defs');
+                const addGrad = (id, color, topOpacity) => {
+                    const lg = document.createElementNS(ns, 'linearGradient');
+                    lg.setAttribute('id', id);
+                    lg.setAttribute('x1', '0'); lg.setAttribute('y1', '0');
+                    lg.setAttribute('x2', '0'); lg.setAttribute('y2', '1');
+                    const s1 = document.createElementNS(ns, 'stop');
+                    s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', color); s1.setAttribute('stop-opacity', String(topOpacity));
+                    const s2 = document.createElementNS(ns, 'stop');
+                    s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', color); s2.setAttribute('stop-opacity', '0');
+                    lg.append(s1, s2);
+                    defs.append(lg);
+                };
+                addGrad('hist-grad-cpu', '#3b82f6', 0.18);
+                addGrad('hist-grad-ram', '#8b5cf6', 0.14);
+                addGrad('hist-grad-disk', '#14b8a6', 0.10);
+                svg.append(defs);
 
                 for (const pct of [0, 25, 50, 75, 100]) {
                     const y = padT + plotH - (pct / 100) * plotH;
                     const gl = document.createElementNS(ns, 'line');
                     gl.setAttribute('x1', String(padL)); gl.setAttribute('x2', String(W - padR));
                     gl.setAttribute('y1', String(y)); gl.setAttribute('y2', String(y));
-                    gl.setAttribute('stroke', '#e2e8f0'); gl.setAttribute('stroke-width', '1');
+                    gl.setAttribute('stroke', pct === 0 ? '#cbd5e1' : '#e8eef5');
+                    gl.setAttribute('stroke-width', '1');
+                    if (pct > 0 && pct < 100) gl.setAttribute('stroke-dasharray', '3 3');
                     const txt = document.createElementNS(ns, 'text');
-                    txt.setAttribute('x', String(padL - 4)); txt.setAttribute('y', String(y + 3));
+                    txt.setAttribute('x', String(padL - 6)); txt.setAttribute('y', String(y + 3));
                     txt.setAttribute('text-anchor', 'end'); txt.setAttribute('fill', '#64748b');
-                    txt.setAttribute('font-size', '9');
-                    txt.textContent = `${pct}%`;
+                    txt.setAttribute('font-size', '9.5');
+                    txt.textContent = `${pct} %`;
                     svg.append(gl, txt);
                 }
-                const drawSeries = (key, color) => {
-                    const d = pts.map((pt, idx) => {
-                        const x = padL + (idx / (pts.length - 1)) * plotW;
-                        const v = Math.min(100, Math.max(0, Number(pt[key]) || 0));
-                        const y = padT + plotH - (v / 100) * plotH;
-                        return `${x.toFixed(1)},${y.toFixed(1)}`;
-                    }).join(' ');
-                    const pl = document.createElementNS(ns, 'polyline');
-                    pl.setAttribute('fill', 'none'); pl.setAttribute('stroke', color); pl.setAttribute('stroke-width', '2');
-                    pl.setAttribute('points', d);
-                    svg.append(pl);
-                };
-                drawSeries('disk_max', '#d97706');
-                drawSeries('ram_avg', '#7c3aed');
-                drawSeries('cpu_avg', '#0284c7');
 
-                const fmtShort = ts => new Date(ts * 1000).toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-                const lblStart = document.createElementNS(ns, 'text');
-                lblStart.setAttribute('x', String(padL)); lblStart.setAttribute('y', String(H - 6));
-                lblStart.setAttribute('fill', '#64748b'); lblStart.setAttribute('font-size', '9');
-                lblStart.textContent = fmtShort(pts[0].timestamp);
-                const lblEnd = document.createElementNS(ns, 'text');
-                lblEnd.setAttribute('x', String(W - padR)); lblEnd.setAttribute('y', String(H - 6));
-                lblEnd.setAttribute('text-anchor', 'end'); lblEnd.setAttribute('fill', '#64748b'); lblEnd.setAttribute('font-size', '9');
-                lblEnd.textContent = fmtShort(pts[pts.length - 1].timestamp);
-                svg.append(lblStart, lblEnd);
+                const xFor = idx => padL + (idx / (pts.length - 1)) * plotW;
+                const yFor = val => padT + plotH - (Math.min(100, Math.max(0, Number(val) || 0)) / 100) * plotH;
+
+                const drawSeries = (key, color, gradId) => {
+                    const coords = pts.map((pt, idx) => [xFor(idx), yFor(pt[key])]);
+                    const lineD = coords.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+                    const baseY = (padT + plotH).toFixed(1);
+                    const areaD = `${lineD} L${coords[coords.length - 1][0].toFixed(1)},${baseY} L${coords[0][0].toFixed(1)},${baseY} Z`;
+
+                    const area = document.createElementNS(ns, 'path');
+                    area.setAttribute('d', areaD);
+                    area.setAttribute('fill', `url(#${gradId})`);
+
+                    const path = document.createElementNS(ns, 'path');
+                    path.setAttribute('d', lineD);
+                    path.setAttribute('fill', 'none');
+                    path.setAttribute('stroke', color);
+                    path.setAttribute('stroke-width', '1.8');
+                    path.setAttribute('stroke-linecap', 'round');
+                    path.setAttribute('stroke-linejoin', 'round');
+                    svg.append(area, path);
+                };
+                drawSeries('disk_max', '#14b8a6', 'hist-grad-disk');
+                drawSeries('ram_avg', '#8b5cf6', 'hist-grad-ram');
+                drawSeries('cpu_avg', '#3b82f6', 'hist-grad-cpu');
+
+                const tickCount = Math.min(5, pts.length);
+                const spanSec = pts[pts.length - 1].timestamp - pts[0].timestamp;
+                const fmtAxis = ts => new Date(ts * 1000).toLocaleDateString(
+                    'de-DE',
+                    spanSec > 172800 ? { day: '2-digit', month: '2-digit' } : { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }
+                );
+                for (let t = 0; t < tickCount; t++) {
+                    const idx = Math.round((t / (tickCount - 1)) * (pts.length - 1));
+                    const x = xFor(idx);
+                    const lbl = document.createElementNS(ns, 'text');
+                    lbl.setAttribute('x', x.toFixed(1));
+                    lbl.setAttribute('y', String(H - 6));
+                    lbl.setAttribute('fill', '#64748b');
+                    lbl.setAttribute('font-size', '9.5');
+                    lbl.setAttribute('text-anchor', t === 0 ? 'start' : t === tickCount - 1 ? 'end' : 'middle');
+                    lbl.textContent = fmtAxis(pts[idx].timestamp);
+                    svg.append(lbl);
+                }
+
+                const hoverGroup = document.createElementNS(ns, 'g');
+                hoverGroup.style.display = 'none';
+                const guide = document.createElementNS(ns, 'line');
+                guide.setAttribute('y1', String(padT));
+                guide.setAttribute('y2', String(padT + plotH));
+                guide.setAttribute('stroke', '#94a3b8');
+                guide.setAttribute('stroke-width', '1');
+                guide.setAttribute('stroke-dasharray', '2 2');
+                hoverGroup.append(guide);
+
+                const makeDot = color => {
+                    const c = document.createElementNS(ns, 'circle');
+                    c.setAttribute('r', '3.5');
+                    c.setAttribute('fill', color);
+                    c.setAttribute('stroke', '#ffffff');
+                    c.setAttribute('stroke-width', '1.5');
+                    hoverGroup.append(c);
+                    return c;
+                };
+                const dotDisk = makeDot('#14b8a6');
+                const dotRam = makeDot('#8b5cf6');
+                const dotCpu = makeDot('#3b82f6');
+                svg.append(hoverGroup);
+
+                const hitRect = document.createElementNS(ns, 'rect');
+                hitRect.setAttribute('x', String(padL));
+                hitRect.setAttribute('y', String(padT));
+                hitRect.setAttribute('width', String(plotW));
+                hitRect.setAttribute('height', String(plotH));
+                hitRect.setAttribute('fill', 'transparent');
+                hitRect.style.cursor = 'crosshair';
+                svg.append(hitRect);
+
+                const fmtFull = ts => new Date(ts * 1000).toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+                hitRect.addEventListener('pointermove', ev => {
+                    const rect = svg.getBoundingClientRect();
+                    if (!rect.width) return;
+                    const svgX = ((ev.clientX - rect.left) / rect.width) * W;
+                    const ratio = Math.min(1, Math.max(0, (svgX - padL) / plotW));
+                    const idx = Math.round(ratio * (pts.length - 1));
+                    const pt = pts[idx];
+                    const cx = xFor(idx).toFixed(1);
+                    guide.setAttribute('x1', cx);
+                    guide.setAttribute('x2', cx);
+                    dotCpu.setAttribute('cx', cx); dotCpu.setAttribute('cy', yFor(pt.cpu_avg).toFixed(1));
+                    dotRam.setAttribute('cx', cx); dotRam.setAttribute('cy', yFor(pt.ram_avg).toFixed(1));
+                    dotDisk.setAttribute('cx', cx); dotDisk.setAttribute('cy', yFor(pt.disk_max).toFixed(1));
+                    hoverGroup.style.display = '';
+                    if (readoutEl) {
+                        readoutEl.textContent = `${fmtFull(pt.timestamp)} · CPU ${fmtPct(pt.cpu_avg)} · RAM ${fmtPct(pt.ram_avg)} · Speicher ${fmtPct(pt.disk_max)}`;
+                    }
+                });
+                hitRect.addEventListener('pointerleave', () => {
+                    hoverGroup.style.display = 'none';
+                    if (readoutEl) readoutEl.textContent = defaultHint;
+                });
+
                 chartBox.append(svg);
             } catch (_) {
                 chartBox.innerHTML = '<p class="text-xs text-rose-700 py-4 text-center">Verlaufsdaten konnten nicht geladen werden.</p>';
@@ -2210,6 +2386,30 @@
                     };
                     meter('CPU', sample.cpu, 'cpu'); meter('RAM', sample.ram, 'ram');
                     for (const [path, percent] of Object.entries(sample.disks)) meter(path, percent, 'disk');
+                    const spark = createMiniSparklineSvg(sample.sparkline, Boolean(sample.stale));
+                    if (spark) {
+                        const sparkItem = document.createElement('div');
+                        sparkItem.className = 'resource-meter';
+                        const sparkLabel = document.createElement('span');
+                        sparkLabel.className = 'resource-label';
+                        sparkLabel.textContent = '24 h';
+                        sparkLabel.title = '24-Stunden-Verlauf (CPU blau, RAM violett)';
+                        const sparkBtn = document.createElement('button');
+                        sparkBtn.type = 'button';
+                        sparkBtn.className = 'resource-spark-btn';
+                        sparkBtn.title = '14-Tage-Verlauf & Proxmox-Sizing öffnen';
+                        sparkBtn.setAttribute('aria-label', `Verlauf & Sizing für ${host.display_host || host.host} öffnen`);
+                        sparkBtn.append(spark);
+                        sparkBtn.addEventListener('click', () => openHostHistoryDialog(host));
+                        const detailBtn = document.createElement('button');
+                        detailBtn.type = 'button';
+                        detailBtn.className = 'resource-detail-link';
+                        detailBtn.textContent = 'Verlauf';
+                        detailBtn.title = '14-Tage-Verlauf & Proxmox-Sizing öffnen';
+                        detailBtn.addEventListener('click', () => openHostHistoryDialog(host));
+                        sparkItem.append(sparkLabel, sparkBtn, detailBtn);
+                        meters.append(sparkItem);
+                    }
                     resources.append(meters);
 
                     const pills = document.createElement('div');
@@ -2265,20 +2465,17 @@
                     }
                     if (pills.childElementCount > 0) resources.append(pills);
 
-                    const trendRow = document.createElement('div');
-                    trendRow.className = 'flex items-center gap-2 mt-1.5';
-                    const spark = createMiniSparklineSvg(sample.sparkline);
-                    if (spark) trendRow.append(spark);
-                    const histBtn = document.createElement('button');
-                    histBtn.type = 'button';
-                    histBtn.className = 'text-[11px] text-sky-700 hover:underline';
-                    histBtn.textContent = 'Verlauf & Sizing';
-                    histBtn.addEventListener('click', () => openHostHistoryDialog(host));
-                    trendRow.append(histBtn);
-                    resources.append(trendRow);
-
                     const stamp = document.createElement('div'); stamp.className = `resource-time ${sample.stale ? 'text-amber-700' : 'text-slate-500'}`;
                     stamp.textContent = `${sample.stale ? 'Veraltet · ' : 'Stand: '}${formatTimestamp(new Date(sample.sampled_at * 1000).toISOString())}`;
+                    if (!spark) {
+                        stamp.append(' · ');
+                        const histInline = document.createElement('button');
+                        histInline.type = 'button';
+                        histInline.className = 'text-sky-700 hover:underline font-medium';
+                        histInline.textContent = 'Verlauf & Sizing';
+                        histInline.addEventListener('click', () => openHostHistoryDialog(host));
+                        stamp.append(histInline);
+                    }
                     resources.append(stamp);
                 } else {
                     resources.textContent = 'Keine Messwerte';
@@ -3054,20 +3251,26 @@
 <script src="/assets/ai-analysis.js" defer></script>
 <script src="/assets/incidents.js" defer></script>
 
-<dialog id="host-history-dialog" aria-labelledby="host-history-title" class="bg-white text-slate-900 border rounded-2xl p-5 w-full max-w-2xl shadow-xl" style="max-height:90vh;overflow:auto">
+<dialog id="host-history-dialog" aria-labelledby="host-history-title" class="bg-white text-slate-900 border border-slate-200 rounded-2xl p-5 w-full max-w-2xl shadow-xl" style="max-height:90vh;overflow:auto">
     <div class="flex items-center justify-between gap-3">
         <div>
-            <h2 id="host-history-title" class="font-semibold text-base">Ressourcen-Verlauf</h2>
+            <h2 id="host-history-title" class="font-semibold text-base text-slate-900">Ressourcen-Verlauf</h2>
             <p id="host-history-sub" class="text-xs text-slate-500 mt-0.5"></p>
         </div>
         <button type="button" onclick="document.getElementById('host-history-dialog').close()" class="text-xs text-slate-500 hover:text-slate-900">Schließen</button>
     </div>
-    <div class="flex flex-wrap gap-4 text-xs text-slate-700 mt-3">
-        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-1 rounded bg-sky-600 inline-block"></span>CPU Ø</span>
-        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-1 rounded bg-violet-600 inline-block"></span>RAM Ø</span>
-        <span class="inline-flex items-center gap-1.5"><span class="w-3 h-1 rounded bg-amber-600 inline-block"></span>Speicherplatz Max</span>
+    <div id="host-history-kpis" hidden class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mt-3"></div>
+    <div class="rounded-xl border border-slate-200 bg-white p-3 mt-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 mb-2">
+            <div class="flex flex-wrap items-center gap-3.5">
+                <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-1 rounded-full inline-block" style="background:#3b82f6"></span>CPU Ø</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-1 rounded-full inline-block" style="background:#8b5cf6"></span>RAM Ø</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-1 rounded-full inline-block" style="background:#14b8a6"></span>Speicherplatz</span>
+            </div>
+            <span id="host-history-readout" class="text-[11px] text-slate-500 tabular-nums"></span>
+        </div>
+        <div id="host-history-chart"></div>
     </div>
-    <div id="host-history-chart" class="mt-2"></div>
     <div id="host-history-meta" class="mt-3 space-y-2"></div>
 </dialog>
 
