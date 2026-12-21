@@ -31,7 +31,7 @@ ask() {
     read -r -p "$1 [$2]: " answer </dev/tty
     REPLY=${answer:-$2}
 }
-ask 'Syslog-Server (IP/Hostname)' "${RSYSLOG_SERVER:-192.168.1.163}"; server=$REPLY
+ask 'Syslog-Server (IP/Hostname)' "${RSYSLOG_SERVER:-192.168.1.158}"; server=$REPLY
 [[ $server =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'Ungültiger Server'; exit 1; }
 ask 'Port' "${RSYSLOG_PORT:-5514}"; port=$REPLY
 [[ $port =~ ^[0-9]+$ ]] && ((port > 0 && port <= 65535)) || exit 1

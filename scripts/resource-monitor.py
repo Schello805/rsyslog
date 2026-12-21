@@ -54,11 +54,18 @@ def cgroup_metrics(root=Path('/sys/fs/cgroup'), membership=Path('/proc/self/cgro
         if node == root:
             break
         node = node.parent
-    usage = dict(line.split() for line in (current / 'cpu.stat').read_text().splitlines())
+    cpu_node = current
+    while not (cpu_node / 'cpu.stat').exists() and cpu_node != root:
+        cpu_node = cpu_node.parent
+    usage = dict(line.split() for line in (cpu_node / 'cpu.stat').read_text().splitlines())
     memory = None
     if memory_limit:
-        used = int((current / 'memory.current').read_text())
-        stats = dict(line.split() for line in (current / 'memory.stat').read_text().splitlines())
+        mem_node = current
+        while not (mem_node / 'memory.current').exists() and mem_node != root:
+            mem_node = mem_node.parent
+        used = int((mem_node / 'memory.current').read_text())
+        stat_file = mem_node / 'memory.stat'
+        stats = dict(line.split() for line in stat_file.read_text().splitlines()) if stat_file.exists() else {}
         memory = 100 * max(0, used - int(stats.get('inactive_file', 0))) / memory_limit
     return int(usage['usage_usec']), capacity, memory
 
@@ -197,15 +204,22 @@ def main():
         detected = subprocess.run(['systemd-detect-virt', '--container', '--quiet'], check=False)
         container = detected.returncode == 0
     use_cgroup = args.scope == 'cgroup' or container
+    cpu = None
+    ram = None
     if use_cgroup:
-        first, _, _ = cgroup_metrics()
-        started = time.monotonic()
-        time.sleep(1)
-        current, capacity, ram = cgroup_metrics()
-        cpu = 100 * (current - first) / ((time.monotonic() - started) * 1_000_000 * capacity)
-        if ram is None:
-            ram = memory_usage()
-    else:
+        try:
+            first, _, _ = cgroup_metrics()
+            started = time.monotonic()
+            time.sleep(1)
+            current, capacity, ram = cgroup_metrics()
+            cpu = 100 * (current - first) / ((time.monotonic() - started) * 1_000_000 * capacity)
+            if ram is None:
+                ram = memory_usage()
+        except Exception:
+            if args.scope == 'cgroup':
+                raise
+            cpu = None
+    if cpu is None:
         first_total, first_idle = cpu_sample()
         time.sleep(1)
         total, idle = cpu_sample()
