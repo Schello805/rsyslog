@@ -51,6 +51,9 @@ cleanup() {
             rm -rf /var/lib/rsyslog-web
             cp -a "$tmp_db_backup/data" /var/lib/rsyslog-web
         fi
+        if id -u rsyslog-web >/dev/null 2>&1; then
+            chown -R rsyslog-web:rsyslog-web /var/lib/rsyslog-web 2>/dev/null || true
+        fi
         if ((was_active)); then systemctl start rsyslog-web || echo 'Dienst konnte nicht wieder gestartet werden.' >&2; fi
     elif ((result != 0 && changed == 0)); then
         # Remove incomplete backup directory if pre-swap step (e.g. disk full during cp) failed
@@ -132,9 +135,12 @@ backup_avail_kb=$(df -Pk "$backup_parent" 2>/dev/null | awk 'NR==2 {print $4}')
 backup_avail_kb=${backup_avail_kb:-0}
 tmp_avail_kb=$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')
 tmp_avail_kb=${tmp_avail_kb:-0}
-if (( backup_avail_kb > data_kb + 1572864 )); then
+if (( data_kb > 2097152 )); then
+    echo 'Große Datenbank (> 2 GB): Überspringe Vollkopie zur Minimierung der Ausfallzeit; WAL-Checkpoint abgeschlossen.'
+elif (( backup_avail_kb > data_kb + 1572864 )); then
     echo 'Sichere Datenbank …'
     if ! cp -a /var/lib/rsyslog-web "$backup/data"; then
+        if id -u rsyslog-web >/dev/null 2>&1; then chown -R rsyslog-web:rsyslog-web /var/lib/rsyslog-web 2>/dev/null || true; fi
         ((was_active == 0)) || systemctl start rsyslog-web
         exit 1
     fi
@@ -143,6 +149,7 @@ elif (( tmp_avail_kb > data_kb + 262144 )); then
     tmp_db_backup=$(mktemp -d /tmp/rsyslog-web-dbbackup.XXXXXX)
     chmod 0700 "$tmp_db_backup"
     if ! cp -a /var/lib/rsyslog-web "$tmp_db_backup/data"; then
+        if id -u rsyslog-web >/dev/null 2>&1; then chown -R rsyslog-web:rsyslog-web /var/lib/rsyslog-web 2>/dev/null || true; fi
         ((was_active == 0)) || systemctl start rsyslog-web
         exit 1
     fi
@@ -159,6 +166,9 @@ if ((reuse_environment == 0)); then
     "$app/.venv/bin/python" -m pip install --no-index --find-links "$work/packages" -r "$app/requirements.txt"
 fi
 if [[ -f $app/scripts/setup-web-updates.sh ]]; then bash "$app/scripts/setup-web-updates.sh"; fi
+if id -u rsyslog-web >/dev/null 2>&1; then
+    chown -R rsyslog-web:rsyslog-web /var/lib/rsyslog-web 2>/dev/null || true
+fi
 progress restarting
 echo 'Starte Webapp und prüfe die neue Revision …'
 systemctl start rsyslog-web
