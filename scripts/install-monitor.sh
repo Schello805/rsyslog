@@ -91,14 +91,20 @@ fi
 if [[ -f /etc/rsyslog.d/99-remote.conf ]] && cmp -s "$work/remote.conf" /etc/rsyslog.d/99-remote.conf; then
     rm -f /etc/rsyslog.d/99-remote.conf
 fi
-need_journal_restart=0
-[[ -S /run/systemd/journal/syslog ]] || need_journal_restart=1
+if [[ -d /etc/systemd && -w /etc/systemd ]]; then
+    install -d -m 0755 /etc/systemd/journald.conf.d
+    printf '[Journal]\nForwardToSyslog=yes\n' > /etc/systemd/journald.conf.d/99-forward-to-syslog.conf
+fi
+if id -u syslog >/dev/null 2>&1 && [[ -d /var/log && -w /var/log && ! -e /var/log/syslog ]]; then
+    touch /var/log/syslog
+    chown syslog:adm /var/log/syslog 2>/dev/null || chown syslog /var/log/syslog 2>/dev/null || true
+    chmod 0640 /var/log/syslog 2>/dev/null || true
+fi
+systemctl unmask syslog.socket 2>/dev/null || true
 systemctl enable --now syslog.socket 2>/dev/null || true
+systemctl restart systemd-journald 2>/dev/null || true
 systemctl enable --now rsyslog
 systemctl restart rsyslog
-if ((need_journal_restart)) && [[ -S /run/systemd/journal/syslog ]]; then
-    systemctl restart systemd-journald 2>/dev/null || true
-fi
 if ((forward_only == 0)); then
     systemctl daemon-reload
     systemctl enable --now rsyslog-resource-monitor.timer
