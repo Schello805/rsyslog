@@ -88,8 +88,17 @@ if ! rsyslogd -N1; then
     [[ ! -f /etc/rsyslog.d/99-resource-monitor-remote.conf.bak ]] || mv /etc/rsyslog.d/99-resource-monitor-remote.conf.bak /etc/rsyslog.d/99-resource-monitor-remote.conf
     exit 1
 fi
+if [[ -f /etc/rsyslog.d/99-remote.conf ]] && cmp -s "$work/remote.conf" /etc/rsyslog.d/99-remote.conf; then
+    rm -f /etc/rsyslog.d/99-remote.conf
+fi
+need_journal_restart=0
+[[ -S /run/systemd/journal/syslog ]] || need_journal_restart=1
+systemctl enable --now syslog.socket 2>/dev/null || true
 systemctl enable --now rsyslog
 systemctl restart rsyslog
+if ((need_journal_restart)) && [[ -S /run/systemd/journal/syslog ]]; then
+    systemctl restart systemd-journald 2>/dev/null || true
+fi
 if ((forward_only == 0)); then
     systemctl daemon-reload
     systemctl enable --now rsyslog-resource-monitor.timer
