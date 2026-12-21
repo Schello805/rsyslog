@@ -264,26 +264,70 @@
 
             <a href="/guide" class="inline-block text-sm text-sky-700">Überwachung für ein Gerät einrichten →</a>
         </section>
-        <section data-panel="logs" hidden class="space-y-4">
-        <div class="flex flex-wrap items-center gap-3"><button type="button" id="ai-open" class="px-4 py-2 rounded-lg bg-violet-700 text-white text-sm">Gefilterte Warnungen analysieren</button><button type="button" id="ai-copy-open" class="border rounded-lg px-3 py-2 text-sm text-sky-700">Meldungen für KI kopieren</button><a id="ai-setup" href="/settings#ai" hidden class="text-sm text-violet-700">KI einrichten</a></div>
-        <!-- Filter and Search Toolbar -->
-        <div class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
-            <div class="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                <!-- Search input -->
-                <div class="sm:col-span-4 relative">
-                    <i data-lucide="search" class="w-4 h-4 text-slate-600 absolute left-3 top-3"></i>
-                    <input type="search" name="search" autocorrect="off" autocapitalize="none" spellcheck="false" aria-label="Logs durchsuchen" id="filter-search" oninput="debounceFetchLogs()" placeholder="Volltextsuche in Nachricht, Host, App..."
-                        class="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-transparent">
+        <section data-panel="logs" hidden class="space-y-3.5">
+        <!-- Unified Filter, Search & Actions Card -->
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3.5">
+            <!-- Top Bar: Result Summary & Primary Actions -->
+            <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                <div class="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                    <span>Ergebnisse: <strong id="filtered-count" class="font-semibold text-slate-900 tabular-nums text-sm ml-0.5">0</strong></span>
+                    <span id="active-filter-count" hidden class="px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-800 text-[11px] font-medium"></span>
+                    <button type="button" id="reset-filters-btn" hidden onclick="resetFilters()" class="text-sky-700 hover:text-sky-900 font-medium hover:underline">Zurücksetzen</button>
                 </div>
 
-                <div class="sm:col-span-8" id="advanced-filters">
-                    <p class="text-xs text-slate-600 mb-2">Filter <span id="active-filter-count" class="text-sky-700"></span></p>
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-2">
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" id="ai-open" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-violet-700 hover:bg-violet-600 text-white text-xs font-semibold shadow-sm transition">
+                        <i data-lucide="sparkles" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                        <span>Gefilterte Warnungen analysieren</span>
+                    </button>
+                    <button type="button" id="ai-copy-open" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-medium transition">
+                        <i data-lucide="copy" class="w-3.5 h-3.5 text-slate-500" aria-hidden="true"></i>
+                        <span>Für KI kopieren</span>
+                    </button>
+                    <a id="ai-setup" href="/settings#ai" hidden class="text-xs font-medium text-violet-700 hover:underline px-1">KI einrichten</a>
+
+                    <details class="relative filter-dropdown">
+                        <summary class="filter-pill-btn" style="min-height:30px">
+                            <span>Export &amp; Aktionen</span>
+                            <svg class="filter-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5.5 7.5 10 12l4.5-4.5"/></svg>
+                        </summary>
+                        <div class="absolute right-0 top-full z-30 bg-white border border-slate-200 rounded-xl shadow-xl p-2 mt-1.5 flex flex-col gap-1 min-w-[185px] text-xs">
+                            <button type="button" onclick="this.closest('details').open=false; exportLogs('csv')" class="px-2.5 py-2 rounded-lg hover:bg-slate-100 text-slate-700 transition flex items-center gap-2 text-left">
+                                <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-slate-500" aria-hidden="true"></i>
+                                <span>CSV-Export</span>
+                            </button>
+                            <button type="button" onclick="this.closest('details').open=false; exportLogs('json')" class="px-2.5 py-2 rounded-lg hover:bg-slate-100 text-slate-700 transition flex items-center gap-2 text-left">
+                                <i data-lucide="file-code" class="w-3.5 h-3.5 text-slate-500" aria-hidden="true"></i>
+                                <span>JSON-Export</span>
+                            </button>
+                            <div class="border-t border-slate-100 my-0.5"></div>
+                            <button type="button" onclick="this.closest('details').open=false; confirmClearLogs()" class="px-2.5 py-2 rounded-lg hover:bg-rose-50 text-rose-700 transition flex items-center gap-2 text-left">
+                                <i data-lucide="trash-2" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                                <span>Alle Logs leeren …</span>
+                            </button>
+                        </div>
+                    </details>
+                </div>
+            </div>
+
+            <!-- Primary Filter Grid: Full Width, Uniform Labels & Control Heights -->
+            <div id="advanced-filters" class="grid grid-cols-1 sm:grid-cols-6 lg:grid-cols-12 gap-3 items-end">
+                <!-- Search input -->
+                <div class="filter-search-col sm:col-span-6 lg:col-span-4">
+                    <label for="filter-search" class="filter-field-label"><span>Volltextsuche</span></label>
+                    <div class="relative">
+                        <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true"></i>
+                        <input type="search" name="search" autocorrect="off" autocapitalize="none" spellcheck="false" id="filter-search" oninput="debounceFetchLogs()" placeholder="Nachricht, Host oder App …"
+                            class="filter-control" style="padding-left:2.15rem">
+                    </div>
+                </div>
+
                 <!-- Level Dropdown -->
-                <div class="sm:col-span-1">
-                    <select aria-label="Schweregrad" id="filter-level" onchange="handleLevelFilterChange(); fetchLogs(1)" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+                <div class="sm:col-span-3 lg:col-span-2">
+                    <label for="filter-level" class="filter-field-label"><span>Schweregrad</span></label>
+                    <select id="filter-level" onchange="handleLevelFilterChange(); fetchLogs(1)" class="filter-control">
                         <option value="ALL">Alle Level</option>
-                        <option value="ERROR_CRITICAL">🚨 Nur Fehler & Kritisch</option>
+                        <option value="ERROR_CRITICAL">🚨 Nur Fehler &amp; Kritisch</option>
                         <option value="CRITICAL_ALL">Critical / Notfall</option>
                         <option value="ERROR">Error</option>
                         <option value="WARN">Warning</option>
@@ -294,143 +338,170 @@
                 </div>
 
                 <!-- Host Dropdown -->
-                <div class="sm:col-span-1">
-                    <select aria-label="Host" id="filter-host" onchange="updateHostNameButton(); fetchLogs(1)" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+                <div class="sm:col-span-3 lg:col-span-2">
+                    <div class="filter-field-label">
+                        <label for="filter-host">Host / Quelle</label>
+                        <button id="filter-host-name" type="button" hidden disabled onclick="openSelectedHostName()" class="text-[11px] font-medium text-sky-700 hover:underline">Umbenennen</button>
+                    </div>
+                    <select id="filter-host" onchange="updateHostNameButton(); fetchLogs(1)" class="filter-control">
                         <option value="ALL">Alle Hosts</option>
                     </select>
-                    <label class="block mt-1 text-xs text-slate-600"><input type="checkbox" id="show-legacy-hosts" onchange="toggleLegacyHostOptions()"> Altbestand / interne Absender anzeigen</label>
-                    <button id="filter-host-name" type="button" disabled onclick="openSelectedHostName()" class="mt-1 text-xs text-sky-700 hover:underline disabled:opacity-40 disabled:cursor-not-allowed">Ausgewählten Host benennen</button>
                 </div>
 
                 <!-- App Dropdown -->
-                <div class="sm:col-span-1">
-                    <select aria-label="Dienst" id="filter-app" onchange="fetchLogs(1)" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+                <div class="sm:col-span-3 lg:col-span-2">
+                    <label for="filter-app" class="filter-field-label"><span>Dienst / App</span></label>
+                    <select id="filter-app" onchange="fetchLogs(1)" class="filter-control">
                         <option value="ALL">Alle Dienste</option>
                     </select>
                 </div>
 
-                <!-- Level Exclusion Picker -->
-                <div class="sm:col-span-1">
-                    <details id="level-exclusion-picker" class="relative">
-                        <summary class="cursor-pointer px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-sm select-none"><span id="excluded-level-title">Level ausschließen</span></summary>
-                        <div class="absolute right-0 left-0 top-full z-20 mt-2 p-3 bg-white border border-slate-300 rounded-xl shadow-xl min-w-[240px]">
-                            <p class="text-xs text-slate-500 mb-2">Ausgewählte Level ausblenden:</p>
+                <!-- Period Dropdown (Full Dedicated Column - Never Truncated) -->
+                <div class="sm:col-span-3 lg:col-span-2">
+                    <label for="filter-period" class="filter-field-label"><span>Zeitraum</span></label>
+                    <select id="filter-period" name="period" onchange="onPeriodChange()" class="filter-control">
+                        <option value="ALL">Gesamter Zeitraum</option>
+                        <option value="1">Letzte Stunde</option>
+                        <option value="6">Letzte 6 Stunden</option>
+                        <option value="24">Letzte 24 Stunden</option>
+                        <option value="168">Letzte 7 Tage</option>
+                    </select>
+                </div>
+            </div>
+
+            <!-- Secondary Refinement Bar: Exclusions + On-Demand Drawers -->
+            <div class="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2 min-w-0">
+                    <!-- Level Exclusion Picker -->
+                    <details id="level-exclusion-picker" class="relative filter-dropdown">
+                        <summary class="filter-pill-btn">
+                            <span id="excluded-level-title">Level ausschließen</span>
+                            <svg class="filter-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5.5 7.5 10 12l4.5-4.5"/></svg>
+                        </summary>
+                        <div class="absolute left-0 top-full z-30 mt-1.5 p-3 bg-white border border-slate-200 rounded-xl shadow-xl min-w-[245px]">
+                            <p class="text-[11px] text-slate-500 mb-2">Ausgewählte Level in Ansicht, Export &amp; KI ausblenden:</p>
                             <div id="excluded-level-options" class="space-y-1"></div>
-                            <button type="button" onclick="clearExcludedLevels()" class="mt-3 text-xs text-sky-700 hover:underline">Alle Level anzeigen</button>
+                            <button type="button" onclick="clearExcludedLevels()" class="mt-2.5 text-xs text-sky-700 font-medium hover:underline">Alle Level wieder einblenden</button>
                         </div>
                     </details>
-                </div>
 
-                <!-- Host Exclusion Picker -->
-                <div class="sm:col-span-1">
-                    <details id="host-exclusion-picker" class="relative">
-                        <summary class="cursor-pointer px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-sm select-none"><span id="excluded-host-title">Hosts ausschließen</span></summary>
-                        <div class="absolute right-0 left-0 top-full z-20 mt-2 p-3 bg-white border border-slate-300 rounded-xl shadow-xl min-w-[240px]">
-                            <input id="excluded-host-search" aria-label="Hosts zum Ausschließen suchen" placeholder="Host suchen …" oninput="renderExcludedHosts()" class="w-full mb-2 p-2 rounded bg-slate-50 border border-slate-300 text-xs">
-                            <div id="excluded-host-options" class="max-h-60 overflow-y-auto space-y-1"></div>
-                            <button type="button" onclick="clearExcludedHosts()" class="mt-3 text-xs text-sky-700 hover:underline">Alle wieder anzeigen</button>
+                    <!-- Host Exclusion Picker -->
+                    <details id="host-exclusion-picker" class="relative filter-dropdown">
+                        <summary class="filter-pill-btn">
+                            <span id="excluded-host-title">Hosts ausschließen</span>
+                            <svg class="filter-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5.5 7.5 10 12l4.5-4.5"/></svg>
+                        </summary>
+                        <div class="absolute left-0 top-full z-30 mt-1.5 p-3 bg-white border border-slate-200 rounded-xl shadow-xl min-w-[260px]">
+                            <input id="excluded-host-search" aria-label="Hosts zum Ausschließen suchen" placeholder="Host zum Ausblenden suchen …" oninput="renderExcludedHosts()" class="filter-control filter-control-sm mb-2">
+                            <div id="excluded-host-options" class="max-h-60 overflow-y-auto space-y-0.5"></div>
+                            <div class="mt-2.5 pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                                <button type="button" onclick="clearExcludedHosts()" class="text-xs text-sky-700 font-medium hover:underline">Alle wieder anzeigen</button>
+                                <span class="text-[10px] text-slate-400">Alarme bleiben aktiv</span>
+                            </div>
                         </div>
                     </details>
+
+                    <!-- Active Exclusion Chips (Inline, Compact, No Duplicate Labels) -->
+                    <div id="excluded-host-summary" hidden class="flex flex-wrap items-center gap-1.5 pl-1">
+                        <div id="excluded-level-chips" class="flex flex-wrap items-center gap-1.5"></div>
+                        <div id="excluded-host-chips" class="flex flex-wrap items-center gap-1.5"></div>
+                        <button type="button" onclick="clearAllExclusions()" class="text-xs text-sky-700 hover:underline font-medium px-1" title="Alle Level- und Host-Ausschlüsse aufheben">Alle einblenden</button>
+                    </div>
                 </div>
 
-                <!-- Period & Page Size (combined column) -->
-                <div class="sm:col-span-1 grid grid-cols-2 gap-2">
-                    <select id="filter-period" name="period" aria-label="Zeitraum" onchange="onPeriodChange()" class="w-full px-2 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
-                        <option value="ALL">Gesamter Zeitraum</option><option value="1">1 Stunde</option><option value="6">6 Stunden</option><option value="24">24 Stunden</option><option value="168">7 Tage</option>
-                    </select>
-                    <select aria-label="Einträge pro Seite" id="filter-limit" name="limit" onchange="fetchLogs(1)" class="w-full px-2 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
-                        <option value="25">25 / Seite</option>
-                        <option value="50" selected>50 / Seite</option>
-                        <option value="100">100 / Seite</option>
-                        <option value="250">250 / Seite</option>
-                    </select>
-                </div>
-                    </div>
-                    <!-- Custom Date-Time Range (Von / Bis) -->
-                    <div class="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-end gap-3">
-                        <div class="flex flex-col gap-1">
-                            <label for="filter-since" class="text-xs font-medium text-slate-600">Zeitspanne von</label>
-                            <input type="datetime-local" id="filter-since" name="since" onchange="onCustomRangeChange()" class="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
-                        </div>
-                        <div class="flex flex-col gap-1">
-                            <label for="filter-until" class="text-xs font-medium text-slate-600">Bis</label>
-                            <input type="datetime-local" id="filter-until" name="until" onchange="onCustomRangeChange()" class="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
-                        </div>
-                        <button type="button" id="clear-date-range-btn" hidden onclick="clearDateRange()" class="px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-xs text-sky-700 transition">Zeitspanne aufheben ×</button>
-                    </div>
-                </div>
-            </div>
-            <div id="excluded-host-summary" hidden class="space-y-2">
+                <!-- Right Disclosure Toggles: Custom Date Range & Saved Views / Display Options -->
                 <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-xs font-semibold text-slate-600">Ausschlüsse:</span>
-                    <div id="excluded-level-chips" class="flex flex-wrap gap-1.5"></div>
-                    <div id="excluded-host-chips" class="flex flex-wrap gap-1.5"></div>
-                    <button type="button" onclick="clearAllExclusions()" class="text-xs text-sky-700 hover:underline ml-1">Alle zurücksetzen</button>
+                    <button type="button" id="toggle-date-range-btn" aria-expanded="false" aria-controls="custom-range-drawer" onclick="toggleFilterDrawer('custom-range-drawer', 'toggle-date-range-btn')" class="filter-pill-btn">
+                        <i data-lucide="calendar" class="w-3.5 h-3.5 text-slate-500" aria-hidden="true"></i>
+                        <span id="toggle-date-range-label">Eigene Zeitspanne</span>
+                        <svg class="filter-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5.5 7.5 10 12l4.5-4.5"/></svg>
+                    </button>
+                    <button type="button" id="toggle-view-options-btn" aria-expanded="false" aria-controls="view-options-drawer" onclick="toggleFilterDrawer('view-options-drawer', 'toggle-view-options-btn')" class="filter-pill-btn">
+                        <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5 text-slate-500" aria-hidden="true"></i>
+                        <span>Ansichten &amp; Darstellung</span>
+                        <svg class="filter-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5.5 7.5 10 12l4.5-4.5"/></svg>
+                    </button>
                 </div>
-                <p class="text-xs text-slate-600">Ausgeschlossene Level und Hosts sind in Logansicht, Export und KI-Analyse ausgeblendet. Speicherung und Alarme bleiben aktiv.</p>
             </div>
-            <div class="flex flex-wrap gap-2 items-center">
-                <select id="saved-view-select" aria-label="Gespeicherte Filteransicht" class="border rounded-lg p-2 text-sm"></select>
-                <input id="saved-view-name" aria-label="Name der Filteransicht" maxlength="80" placeholder="Name der Ansicht …" class="border rounded-lg p-2 text-sm">
-                <button type="button" id="saved-view-save" class="border rounded-lg p-2 text-sm text-sky-700">Ansicht speichern</button>
-                <button type="button" id="saved-view-delete" class="border rounded-lg p-2 text-sm">Ansicht löschen</button>
-                <span id="saved-view-status" role="status" class="text-xs text-slate-600"></span>
+
+            <!-- Collapsible Drawer 1: Custom Date-Time Range (Von / Bis) -->
+            <div id="custom-range-drawer" hidden class="rounded-xl bg-slate-50/80 border border-slate-200/80 px-3.5 py-3 flex flex-wrap items-end gap-3">
+                <div>
+                    <label for="filter-since" class="filter-field-label"><span>Zeitspanne von</span></label>
+                    <input type="datetime-local" id="filter-since" name="since" onchange="onCustomRangeChange()" class="filter-control filter-control-sm">
+                </div>
+                <div>
+                    <label for="filter-until" class="filter-field-label"><span>Bis</span></label>
+                    <input type="datetime-local" id="filter-until" name="until" onchange="onCustomRangeChange()" class="filter-control filter-control-sm">
+                </div>
+                <button type="button" id="clear-date-range-btn" hidden onclick="clearDateRange()" class="px-3 py-1.5 rounded-lg bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 text-xs text-slate-700 hover:text-rose-700 font-medium transition">Zeitspanne aufheben ×</button>
+                <p class="text-[11px] text-slate-500 pb-1">Tipp: Ein Klick auf einen Balken im 24-Stunden-Verlauf füllt diese Zeitspanne automatisch aus.</p>
             </div>
-            <div class="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-                <label for="log-time-order">Zeitliche Reihenfolge</label>
-                <select id="log-time-order" onchange="logSortBy = ''; sortLogs(this.value)" class="border rounded-lg p-2 text-sm">
-                    <option value="received">Empfangsreihenfolge (schnell)</option>
-                    <option value="timestamp">Gerätezeitstempel</option>
-                </select>
-                <span id="log-sort-note">Neueste Eingänge zuerst · unabhängig von der Geräteuhr</span>
-            </div>
-            <!-- Secondary Action Row -->
-            <div class="flex items-center justify-between text-xs pt-1 border-t border-slate-200/80">
-                <div class="flex items-center space-x-2 text-slate-600">
-                    <span>Ergebnisse:</span>
-                    <span id="filtered-count" class="font-semibold text-slate-800">0</span>
-                    <button onclick="resetFilters()" class="text-sky-700 hover:text-sky-700 ml-2 hover:underline">Filter zurücksetzen</button>
+
+            <!-- Collapsible Drawer 2: Saved Views & Display / Sort Settings -->
+            <div id="view-options-drawer" hidden class="rounded-xl bg-slate-50/80 border border-slate-200/80 p-3.5 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div class="lg:col-span-7 space-y-1.5">
+                    <span class="filter-field-label"><span>Gespeicherte Filteransichten</span></span>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <select id="saved-view-select" aria-label="Gespeicherte Filteransicht" onchange="updateViewOptionsIndicator()" class="filter-control filter-control-sm sm:w-52"></select>
+                        <input id="saved-view-name" aria-label="Name der Filteransicht" maxlength="80" placeholder="Name der Ansicht …" class="filter-control filter-control-sm sm:w-44">
+                        <button type="button" id="saved-view-save" class="px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-white text-xs font-medium transition whitespace-nowrap">Speichern</button>
+                        <button type="button" id="saved-view-delete" class="px-2.5 py-1.5 rounded-lg bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 text-slate-600 hover:text-rose-700 text-xs transition whitespace-nowrap">Löschen</button>
+                    </div>
+                    <p id="saved-view-status" role="status" class="text-[11px] text-slate-600"></p>
                 </div>
 
-                <details class="relative"><summary class="cursor-pointer text-slate-700 px-3 py-1">Aktionen</summary><div class="absolute right-0 top-full z-20 bg-white border border-slate-300 rounded-xl shadow-xl p-3 mt-2 flex flex-col gap-2 min-w-[180px]">
-                    <!-- Export CSV -->
-                    <button onclick="exportLogs('csv')" class="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 transition flex items-center space-x-1">
-                        <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
-                        <span>CSV Export</span>
-                    </button>
-                    <!-- Export JSON -->
-                    <button onclick="exportLogs('json')" class="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 transition flex items-center space-x-1">
-                        <i data-lucide="file-code" class="w-3.5 h-3.5"></i>
-                        <span>JSON</span>
-                    </button>
-                    <!-- Clear logs -->
-                    <button onclick="confirmClearLogs()" class="px-2.5 py-1 rounded bg-rose-50/40 hover:bg-rose-100/50 text-rose-700 border border-rose-200/50 transition flex items-center space-x-1">
-                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                        <span>Leeren</span>
-                    </button>
-                </div></details>
+                <div class="lg:col-span-5 space-y-2">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                            <label for="log-time-order" class="filter-field-label"><span>Zeitliche Reihenfolge</span></label>
+                            <select id="log-time-order" onchange="logSortBy = ''; sortLogs(this.value); updateViewOptionsIndicator()" class="filter-control filter-control-sm">
+                                <option value="received">Empfangsreihenfolge (schnell)</option>
+                                <option value="timestamp">Gerätezeitstempel</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="filter-limit" class="filter-field-label"><span>Einträge pro Seite</span></label>
+                            <select id="filter-limit" name="limit" onchange="updateViewOptionsIndicator(); fetchLogs(1)" class="filter-control filter-control-sm">
+                                <option value="25">25 / Seite</option>
+                                <option value="50" selected>50 / Seite</option>
+                                <option value="100">100 / Seite</option>
+                                <option value="250">250 / Seite</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                        <label class="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer select-none">
+                            <input type="checkbox" id="show-legacy-hosts" onchange="toggleLegacyHostOptions(); updateViewOptionsIndicator()" class="rounded">
+                            <span>Altbestand / interne Absender im Host-Filter listen</span>
+                        </label>
+                        <span id="log-sort-note">Neueste Eingänge zuerst</span>
+                    </div>
+                </div>
             </div>
         </div>
 
-        <!-- 24h Activity & Severity Histogram -->
-        <div id="logs-histogram-card" class="bg-white border border-slate-200 rounded-xl p-3.5 shadow-sm space-y-2">
+        <!-- 24h Activity & Severity Histogram with Integrated Quick-Filter Legend -->
+        <div id="logs-histogram-card" class="bg-white border border-slate-200 rounded-2xl p-3.5 sm:px-4 shadow-sm space-y-2">
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                 <span class="font-medium text-slate-700">Verlauf der letzten 24 Stunden <span class="font-normal text-slate-500">(Balken anklicken, um Stunde zu filtern)</span></span>
-                <span id="logs-histogram-summary" class="text-slate-500">Wird geladen …</span>
+                <span id="logs-histogram-summary" class="text-slate-500 tabular-nums">Wird geladen …</span>
             </div>
-            <div id="logs-histogram-bars" class="grid grid-cols-24 gap-1 items-end h-14 pt-1" style="grid-template-columns: repeat(24, minmax(0, 1fr));" role="group" aria-label="Stündlicher Log-Verlauf der letzten 24 Stunden"></div>
+            <div id="logs-histogram-bars" class="grid grid-cols-24 gap-1 items-end h-12 pt-1" style="grid-template-columns: repeat(24, minmax(0, 1fr));" role="group" aria-label="Stündlicher Log-Verlauf der letzten 24 Stunden"></div>
             <div class="flex justify-between text-[10px] text-slate-400 font-mono">
                 <span id="hist-label-start">-24h</span>
                 <span id="hist-label-mid">-12h</span>
                 <span id="hist-label-now">Jetzt</span>
             </div>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2 text-xs text-slate-600" aria-label="Farblegende der Schweregrade">
-            <span class="mr-1">Schweregrad</span>
-            <span class="level-badge severity-critical">KRITISCH</span><span class="level-badge severity-error">ERROR</span>
-            <span class="level-badge severity-warn">WARN</span><span class="level-badge severity-info">INFO</span>
-            <span class="level-badge severity-notice">NOTICE</span><span class="level-badge severity-debug">DEBUG</span>
+            <div class="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500" role="group" aria-label="Schweregrad-Schnellfilter und Farblegende">
+                <span class="mr-1">Schweregrad:</span>
+                <button type="button" data-quick-level="CRITICAL_ALL" aria-pressed="false" onclick="toggleQuickLevelFilter('CRITICAL_ALL')" title="Nur kritische Meldungen filtern" class="level-badge severity-critical severity-filter-pill">KRITISCH</button>
+                <button type="button" data-quick-level="ERROR" aria-pressed="false" onclick="toggleQuickLevelFilter('ERROR')" title="Nur Fehler (ERROR) filtern" class="level-badge severity-error severity-filter-pill">ERROR</button>
+                <button type="button" data-quick-level="WARN" aria-pressed="false" onclick="toggleQuickLevelFilter('WARN')" title="Nur Warnungen (WARN) filtern" class="level-badge severity-warn severity-filter-pill">WARN</button>
+                <button type="button" data-quick-level="INFO" aria-pressed="false" onclick="toggleQuickLevelFilter('INFO')" title="Nur Info-Meldungen filtern" class="level-badge severity-info severity-filter-pill">INFO</button>
+                <button type="button" data-quick-level="NOTICE" aria-pressed="false" onclick="toggleQuickLevelFilter('NOTICE')" title="Nur Notice-Meldungen filtern" class="level-badge severity-notice severity-filter-pill">NOTICE</button>
+                <button type="button" data-quick-level="DEBUG" aria-pressed="false" onclick="toggleQuickLevelFilter('DEBUG')" title="Nur Debug-Meldungen filtern" class="level-badge severity-debug severity-filter-pill">DEBUG</button>
+            </div>
         </div>
         <div id="logs-loading" class="hidden flex items-center gap-2 text-sm text-sky-700" role="status" aria-live="polite">
             <svg class="animate-spin w-5 h-5" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" opacity="0.25"></circle><path d="M12 3a9 9 0 0 1 9 9" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path></svg>
@@ -716,12 +787,21 @@
             list.scrollTop = previousScroll;
             if (focusedHost) [...list.querySelectorAll('input')].find(input => input.dataset.host === focusedHost)?.focus({ preventScroll: true });
             document.getElementById('excluded-host-title').textContent = excludedHosts.size ? `Hosts ausschließen (${excludedHosts.size})` : 'Hosts ausschließen';
+            document.querySelector('#host-exclusion-picker > summary')?.toggleAttribute('data-active', excludedHosts.size > 0);
             updateExclusionsSummary();
             const chips = document.getElementById('excluded-host-chips'); chips.replaceChildren();
             excludedHosts.forEach(host => {
                 const button = document.createElement('button'); button.type = 'button';
-                button.className = 'text-xs px-2 py-1 rounded-lg bg-slate-100 border border-slate-300 text-slate-700';
-                button.textContent = `${hostLabel(host)} ×`; button.setAttribute('aria-label', `${hostLabel(host)} wieder anzeigen`);
+                button.className = 'exclusion-chip';
+                button.title = `Host ${hostLabel(host)} ist ausgeblendet – Klicken zum Einblenden`;
+                button.setAttribute('aria-label', `${hostLabel(host)} wieder anzeigen`);
+                const txt = document.createElement('span');
+                txt.textContent = hostLabel(host);
+                const close = document.createElement('span');
+                close.setAttribute('aria-hidden', 'true');
+                close.className = 'text-slate-400 font-semibold leading-none';
+                close.textContent = '×';
+                button.append(txt, close);
                 button.addEventListener('click', () => { excludedHosts.delete(host); saveExcludedHosts(); fetchLogs(1); }); chips.append(button);
             });
         }
@@ -759,6 +839,40 @@
             fetchLogs(1);
         }
 
+        function syncQuickLevelPills() {
+            const current = document.getElementById('filter-level')?.value || 'ALL';
+            document.querySelectorAll('[data-quick-level]').forEach(btn => {
+                btn.setAttribute('aria-pressed', btn.dataset.quickLevel === current ? 'true' : 'false');
+            });
+        }
+
+        function toggleQuickLevelFilter(levelVal) {
+            const sel = document.getElementById('filter-level');
+            if (!sel) return;
+            sel.value = sel.value === levelVal ? 'ALL' : levelVal;
+            handleLevelFilterChange();
+            fetchLogs(1);
+        }
+
+        function toggleFilterDrawer(drawerId, btnId, forceOpen) {
+            const drawer = document.getElementById(drawerId);
+            const btn = document.getElementById(btnId);
+            if (!drawer || !btn) return;
+            const open = typeof forceOpen === 'boolean' ? forceOpen : drawer.hidden;
+            drawer.hidden = !open;
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+
+        function updateViewOptionsIndicator() {
+            const btn = document.getElementById('toggle-view-options-btn');
+            if (!btn) return;
+            const hasSavedSelected = Boolean(document.getElementById('saved-view-select')?.value);
+            const nonDefaultLimit = (document.getElementById('filter-limit')?.value || '50') !== '50';
+            const nonDefaultSort = (document.getElementById('log-time-order')?.value || 'received') !== 'received';
+            const legacyShown = Boolean(document.getElementById('show-legacy-hosts')?.checked);
+            btn.toggleAttribute('data-active', hasSavedSelected || nonDefaultLimit || nonDefaultSort || legacyShown);
+        }
+
         function handleLevelFilterChange() {
             const lvl = document.getElementById('filter-level').value;
             if (lvl !== 'ALL') {
@@ -774,6 +888,7 @@
                 }
                 if (changed) saveExcludedLevels();
             }
+            syncQuickLevelPills();
         }
 
         function isLevelExcluded(level) {
@@ -795,8 +910,17 @@
                     const item = AVAILABLE_LEVEL_EXCLUSIONS.find(l => l.id === lvl) || { label: lvl, badge: lvl, css: severityClass(lvl) };
                     const button = document.createElement('button');
                     button.type = 'button';
-                    button.className = 'text-xs px-2 py-1 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 inline-flex items-center gap-1.5 hover:bg-slate-200 transition';
-                    button.innerHTML = `<span class="level-badge ${item.css} text-[10px] py-0 px-1.5">${item.badge}</span> <span>${item.label}</span> ×`;
+                    button.className = 'exclusion-chip exclusion-chip-level';
+                    button.title = `Level ${item.label} ist ausgeblendet – Klicken zum Einblenden`;
+                    const badge = document.createElement('span');
+                    badge.className = `level-badge ${item.css}`;
+                    badge.style.cssText = 'font-size:10px;padding:1px 6px';
+                    badge.textContent = item.badge;
+                    const close = document.createElement('span');
+                    close.setAttribute('aria-hidden', 'true');
+                    close.className = 'text-slate-400 font-semibold leading-none';
+                    close.textContent = '×';
+                    button.append(badge, close);
                     button.setAttribute('aria-label', `Level ${item.label} wieder anzeigen`);
                     button.addEventListener('click', () => {
                         excludedLevels.delete(lvl);
@@ -846,6 +970,7 @@
             }
             const title = document.getElementById('excluded-level-title');
             if (title) title.textContent = excludedLevels.size ? `Level ausschließen (${excludedLevels.size})` : 'Level ausschließen';
+            document.querySelector('#level-exclusion-picker > summary')?.toggleAttribute('data-active', excludedLevels.size > 0);
             updateExclusionsSummary();
         }
 
@@ -922,7 +1047,17 @@
             }
             const clearBtn = document.getElementById('clear-date-range-btn');
             if (clearBtn) clearBtn.hidden = !(rawSince || rawUntil);
-            return { sinceIso, untilIso, hasRange: Boolean(sinceIso || untilIso) };
+            const hasRange = Boolean(sinceIso || untilIso);
+            const rangeToggleBtn = document.getElementById('toggle-date-range-btn');
+            const rangeToggleLbl = document.getElementById('toggle-date-range-label');
+            if (rangeToggleBtn) {
+                rangeToggleBtn.toggleAttribute('data-active', hasRange);
+                if (rangeToggleLbl) rangeToggleLbl.textContent = hasRange ? 'Zeitspanne aktiv' : 'Eigene Zeitspanne';
+                if (hasRange && document.getElementById('custom-range-drawer')?.hidden) {
+                    toggleFilterDrawer('custom-range-drawer', 'toggle-date-range-btn', true);
+                }
+            }
+            return { sinceIso, untilIso, hasRange };
         }
 
         function onPeriodChange() {
@@ -1058,8 +1193,16 @@
             document.getElementById('logs-table').setAttribute('aria-busy', 'true');
             currentPage = page;
             const { sinceIso, untilIso, hasRange } = getCustomRangeIso();
-            const activeFilters = ['filter-level', 'filter-host', 'filter-app', 'filter-period'].filter(id => document.getElementById(id).value !== 'ALL').length + (hasRange ? 1 : 0) + (excludedHosts.size ? 1 : 0) + (typeof excludedLevels !== 'undefined' && excludedLevels.size ? 1 : 0);
-            document.getElementById('active-filter-count').textContent = activeFilters ? `(${activeFilters} aktiv)` : '';
+            syncQuickLevelPills();
+            const hasSearch = Boolean(document.getElementById('filter-search').value.trim());
+            const activeFilters = ['filter-level', 'filter-host', 'filter-app', 'filter-period'].filter(id => document.getElementById(id).value !== 'ALL').length + (hasSearch ? 1 : 0) + (hasRange ? 1 : 0) + (excludedHosts.size ? 1 : 0) + (typeof excludedLevels !== 'undefined' && excludedLevels.size ? 1 : 0);
+            const activeBadge = document.getElementById('active-filter-count');
+            if (activeBadge) {
+                activeBadge.hidden = activeFilters === 0;
+                activeBadge.textContent = activeFilters ? `${activeFilters} Filter aktiv` : '';
+            }
+            const resetBtn = document.getElementById('reset-filters-btn');
+            if (resetBtn) resetBtn.hidden = activeFilters === 0;
             const search = document.getElementById('filter-search').value;
             const level = document.getElementById('filter-level').value;
             const host = document.getElementById('filter-host').value;
@@ -1197,7 +1340,13 @@
             fetchLogs(1);
         }
 
-        function updateHostNameButton() { document.getElementById('filter-host-name').disabled = document.getElementById('filter-host').value === 'ALL'; }
+        function updateHostNameButton() {
+            const btn = document.getElementById('filter-host-name');
+            if (!btn) return;
+            const isAll = document.getElementById('filter-host').value === 'ALL';
+            btn.disabled = isAll;
+            btn.hidden = isAll;
+        }
         function openSelectedHostName() {
             const host = document.getElementById('filter-host').value;
             if (host !== 'ALL') openHostNameDialog({host, display_host:hostLabels[host] || host});
@@ -3157,7 +3306,7 @@
                     getCustomRangeIso();
                     excludedHosts = new Set(view.excluded); saveExcludedHosts(); renderExcludedHosts();
                     excludedLevels = new Set(view.excludedLevels || []); saveExcludedLevels(); renderExcludedLevels();
-                    logSortBy = view.sortBy; logSortOrder = view.sortOrder; updateSortIndicators(); updateHostNameButton(); fetchLogs(1);
+                    logSortBy = view.sortBy; logSortOrder = view.sortOrder; updateSortIndicators(); updateHostNameButton(); updateViewOptionsIndicator(); fetchLogs(1);
                 }
             });
             // Apply deep-link query parameters (e.g. from Telegram / ntfy alert links)
@@ -3195,6 +3344,21 @@
             updateSortIndicators();
             renderExcludedHosts();
             renderExcludedLevels();
+            syncQuickLevelPills();
+            updateViewOptionsIndicator();
+            document.addEventListener('click', ev => {
+                document.querySelectorAll('details.filter-dropdown[open]').forEach(d => {
+                    if (!d.contains(ev.target)) d.open = false;
+                });
+            });
+            document.addEventListener('keydown', ev => {
+                if (ev.key !== 'Escape') return;
+                document.querySelectorAll('details.filter-dropdown[open]').forEach(d => {
+                    const hadFocus = d.contains(document.activeElement);
+                    d.open = false;
+                    if (hadFocus) d.querySelector('summary')?.focus();
+                });
+            });
             lucide.createIcons();
             loadVersionInfo();
             setInterval(loadVersionInfo, 60000);
