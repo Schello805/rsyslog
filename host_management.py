@@ -217,6 +217,36 @@ async def remove_batch(body: BatchRemoval, request: Request):
     }
 
 
+@router.post('/remove-unassigned')
+async def remove_unassigned_batch(body: BatchRemoval, request: Request):
+    if not is_same_origin_request(request) or request.headers.get('x-rsyslog-action') != 'remove-host':
+        raise HTTPException(403, 'Alte Einträge bitte über die App löschen.')
+    cleaned = []
+    for raw in body.hosts:
+        val = (raw or '').strip()
+        if not val:
+            continue
+        if len(val) > 255 or any(ord(c) < 32 for c in val) or database.is_source_ip(val):
+            raise HTTPException(422, 'Nur alte Einträge ohne Quell-IP können hierüber bereinigt werden.')
+        if val not in cleaned:
+            cleaned.append(val)
+    if not cleaned:
+        raise HTTPException(422, 'Mindestens einen alten Eintrag auswählen.')
+    from ai_analysis import _busy, _snapshots
+    if _busy.locked():
+        raise HTTPException(409, 'Eine KI-Analyse läuft noch. Bitte danach erneut löschen.')
+    async with _busy:
+        deleted_logs = await asyncio.to_thread(remove_hosts, cleaned)
+        _snapshots.clear()
+    _forget_removed_hosts(cleaned)
+    return {
+        'success': True,
+        'removed_count': len(cleaned),
+        'hosts': cleaned,
+        'deleted_logs': deleted_logs,
+    }
+
+
 class PruneStalePayload(BaseModel):
     days: int = Field(7, ge=1, le=3650)
 

@@ -245,7 +245,13 @@
             </div>
             <details id="unassigned-hosts" hidden class="mt-4 border rounded-xl p-3">
                 <summary id="unassigned-summary" class="text-sm font-medium cursor-pointer"></summary>
-                <p class="text-xs text-slate-600 my-3">Für diese historischen oder internen Meldungen ist keine Quell-IP gespeichert. Sie zählen nicht als Geräte. Alle Logs bleiben erhalten und können hier geprüft werden.</p>
+                <div class="flex flex-wrap items-center justify-between gap-2 my-3">
+                    <p class="text-xs text-slate-600">Für diese historischen oder internen Einträge ist keine Quell-IP gespeichert. Sie zählen nicht als Geräte und können hier einzeln oder gesammelt bereinigt werden.</p>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button id="prune-zero-unassigned-btn" type="button" hidden class="px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-300 text-xs text-slate-700 transition"></button>
+                        <button id="delete-all-unassigned-btn" type="button" class="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition"></button>
+                    </div>
+                </div>
                 <div class="overflow-x-auto"><table class="device-table w-full text-left text-sm" aria-label="Meldungen ohne gespeicherte Quell-IP"><thead><tr><th>Alter Eintrag</th><th>Logs</th><th>Letzte Meldung</th><th>Aktion</th></tr></thead><tbody id="unassigned-rows"></tbody></table></div>
             </details>
             <details id="rejected-hosts-panel" hidden class="mt-4 border border-rose-200 bg-rose-50/40 rounded-xl p-3">
@@ -1657,19 +1663,86 @@
             }
         }
 
+        async function removeUnassignedHosts(hostNames, triggerBtn) {
+            if (!Array.isArray(hostNames) || !hostNames.length) return;
+            if (triggerBtn) triggerBtn.disabled = true;
+            try {
+                const res = await fetch('/api/hosts/remove-unassigned', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-RSyslog-Action': 'remove-host' },
+                    body: JSON.stringify({ hosts: hostNames }),
+                });
+                const data = await readJsonSafe(res);
+                if (!res.ok || !data.success) throw new Error(data.detail || `Löschen fehlgeschlagen (HTTP ${res.status})`);
+                const removedSet = new Set(data.hosts || hostNames);
+                if (lastDashboardData && Array.isArray(lastDashboardData.unassigned_hosts)) {
+                    lastDashboardData.unassigned_hosts = lastDashboardData.unassigned_hosts.filter(h => !removedSet.has(h.host));
+                    renderUnassignedHosts(lastDashboardData.unassigned_hosts);
+                }
+                for (const name of removedSet) excludedHosts.delete(name);
+                saveExcludedHosts();
+                if (removedSet.has(document.getElementById('filter-host').value)) document.getElementById('filter-host').value = 'ALL';
+                showToast(
+                    removedSet.size === 1
+                        ? `Alter Eintrag „${[...removedSet][0]}“ entfernt.`
+                        : `${removedSet.size} alte Einträge (${Number(data.deleted_logs || 0).toLocaleString('de-DE')} Logs) entfernt.`,
+                    'success'
+                );
+                clearDashboardSnapshot();
+                fetchStats({ force: true, wake: true, replaceInFlight: true });
+                fetchFilters();
+            } catch (err) {
+                showToast(err.message || 'Fehler beim Löschen alter Einträge', 'error');
+                if (triggerBtn) triggerBtn.disabled = false;
+            }
+        }
+
         function renderUnassignedHosts(hosts) {
             document.getElementById('unassigned-hosts').hidden = !hosts.length;
-            document.getElementById('unassigned-summary').textContent = `Meldungen ohne gespeicherte Quell-IP (${hosts.reduce((sum, host) => sum + host.log_count, 0).toLocaleString('de-DE')} Logs · ${hosts.length} Einträge)`;
+            const totalLogs = hosts.reduce((sum, host) => sum + (host.log_count || 0), 0);
+            document.getElementById('unassigned-summary').textContent = `Meldungen ohne gespeicherte Quell-IP (${totalLogs.toLocaleString('de-DE')} Logs · ${hosts.length} Einträge)`;
+            const zeroLogNames = hosts.filter(h => !(h.log_count > 0)).map(h => h.host);
+            const allNames = hosts.map(h => h.host);
+            const zeroBtn = document.getElementById('prune-zero-unassigned-btn');
+            if (zeroBtn) {
+                zeroBtn.hidden = zeroLogNames.length === 0;
+                zeroBtn.disabled = false;
+                zeroBtn.textContent = `Leere Einträge (0 Logs) löschen (${zeroLogNames.length})`;
+                zeroBtn.onclick = () => removeUnassignedHosts(zeroLogNames, zeroBtn);
+            }
+            const allBtn = document.getElementById('delete-all-unassigned-btn');
+            if (allBtn) {
+                allBtn.disabled = false;
+                allBtn.textContent = `Alle ${allNames.length} Einträge inkl. Logs löschen`;
+                allBtn.onclick = () => {
+                    if (totalLogs > 0 && !confirm(`Alle ${allNames.length} alten Einträge ohne Quell-IP samt ${totalLogs.toLocaleString('de-DE')} Logs endgültig löschen?`)) return;
+                    removeUnassignedHosts(allNames, allBtn);
+                };
+            }
             const body = document.getElementById('unassigned-rows'); body.replaceChildren();
             for (const host of [...hosts].sort((a,b) => a.host.localeCompare(b.host, 'de', {numeric:true, sensitivity:'base'}))) {
                 const row = document.createElement('tr');
-                for (const value of [host.host, host.log_count.toLocaleString('de-DE'), formatTimestamp(host.last_message)]) {
+                const lastText = host.last_message ? formatTimestamp(host.last_message) : 'Keine gespeicherten Logs';
+                for (const value of [host.host, (host.log_count || 0).toLocaleString('de-DE'), lastText]) {
                     const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
                 }
-                const cell = document.createElement('td'), button = document.createElement('button');
-                button.type = 'button'; button.className = 'text-sky-700'; button.textContent = 'Logs prüfen';
-                button.addEventListener('click', () => openLogFilter('ALL', host.host));
-                cell.append(button); row.append(cell); body.append(row);
+                const cell = document.createElement('td');
+                const grp = document.createElement('div');
+                grp.className = 'flex flex-wrap gap-3';
+                if (host.log_count > 0) {
+                    const button = document.createElement('button');
+                    button.type = 'button'; button.className = 'text-sky-700 hover:underline'; button.textContent = 'Logs prüfen';
+                    button.addEventListener('click', () => openLogFilter('ALL', host.host));
+                    grp.append(button);
+                }
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'text-rose-700 hover:underline';
+                delBtn.textContent = 'Löschen';
+                delBtn.setAttribute('aria-label', `Alten Eintrag ${host.host} löschen`);
+                delBtn.addEventListener('click', () => removeUnassignedHosts([host.host], delBtn));
+                grp.append(delBtn);
+                cell.append(grp); row.append(cell); body.append(row);
             }
         }
 

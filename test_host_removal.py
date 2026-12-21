@@ -323,5 +323,32 @@ class HostRemovalTests(unittest.TestCase):
                 )
         asyncio.run(check())
 
+    def test_remove_unassigned_cleans_legacy_hostname_entries_and_logs(self):
+        database.touch_monitored_host('adguard')
+        database.touch_monitored_host('iobroker')
+        database.insert_log('rsyslog', 'storage-monitor', 'WARN', 'disk note')
+        summary_before = database.get_dashboard_summary()
+        self.assertEqual({h['host'] for h in summary_before['unassigned_hosts']}, {'adguard', 'iobroker', 'rsyslog'})
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test') as client:
+                headers = {'X-RSyslog-Action': 'remove-host'}
+                # Reject valid IP addresses on /remove-unassigned
+                self.assertEqual(
+                    (await client.post('/api/hosts/remove-unassigned', json={'hosts': ['192.0.2.1']}, headers=headers)).status_code,
+                    422,
+                )
+                # Clean up 0-log legacy entries first
+                res = await client.post('/api/hosts/remove-unassigned', json={'hosts': ['adguard', 'iobroker']}, headers=headers)
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual([h['host'] for h in database.get_dashboard_summary()['unassigned_hosts']], ['rsyslog'])
+
+                # Clean up remaining legacy entry with stored logs
+                res2 = await client.post('/api/hosts/remove-unassigned', json={'hosts': ['rsyslog']}, headers=headers)
+                self.assertEqual(res2.status_code, 200)
+                self.assertEqual(res2.json()['deleted_logs'], 1)
+                self.assertEqual(database.get_dashboard_summary()['unassigned_hosts'], [])
+        asyncio.run(check())
+
 
 if __name__ == '__main__':unittest.main()
