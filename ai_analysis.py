@@ -12,7 +12,14 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 from typing import Literal
 
-from database import get_logs, get_setting, save_all_settings, get_db_connection
+from database import (
+    _resolve_receipt_id_bounds,
+    get_db_connection,
+    get_host_aliases,
+    get_logs,
+    get_setting,
+    save_all_settings,
+)
 
 router = APIRouter(prefix='/api/ai')
 _snapshots = {}
@@ -79,6 +86,7 @@ async def save_settings(request: Request):
 
 
 class Filters(BaseModel):
+    log_id: int | None = Field(None, ge=1)
     level: str = Field('ALL', max_length=30)
     host: str = Field('ALL', max_length=255)
     app: str = Field('ALL', max_length=255)
@@ -89,6 +97,54 @@ class Filters(BaseModel):
     exclude_hosts: list[str] = Field(default_factory=list, max_length=200)
     exclude_levels: list[str] = Field(default_factory=list, max_length=20)
     limit: Literal[25,50,100] = 100
+
+
+def _load_single_log_entries(log_id: int) -> tuple[list[dict], int]:
+    conn = get_db_connection()
+    row = conn.execute(
+        "SELECT id, timestamp, COALESCE(NULLIF(received_at,''), timestamp) AS received_at, "
+        "host, app, level, facility, message FROM logs WHERE id = ?",
+        (log_id,),
+    ).fetchone()
+    if row is None:
+        return [], 0
+    aliases = get_host_aliases()
+    raw_host = str(row['host'] or '')
+    alias = aliases.get(raw_host, raw_host)
+    host_display = f"{alias} ({raw_host})" if alias and alias != raw_host else raw_host
+
+    occ_count = 1
+    oldest_ts = str(row['timestamp'] or row['received_at'] or '')
+    newest_ts = oldest_ts
+    min_id, _, is_empty = _resolve_receipt_id_bounds(conn, hours=24)
+    if not is_empty and min_id is not None:
+        stat = conn.execute(
+            """
+            SELECT COUNT(*), MIN(timestamp), MAX(timestamp)
+            FROM (
+                SELECT timestamp FROM logs
+                WHERE host = ? AND id >= ? AND app = ? AND level = ? AND message = ?
+                LIMIT 500
+            )
+            """,
+            (raw_host, min_id, row['app'], row['level'], row['message']),
+        ).fetchone()
+        if stat and stat[0]:
+            occ_count = max(1, int(stat[0]))
+            oldest_ts = str(stat[1] or oldest_ts)
+            newest_ts = str(stat[2] or newest_ts)
+
+    entry = {
+        'timestamp': redact(newest_ts[:2000]),
+        'host': redact(host_display[:2000]),
+        'app': redact(str(row['app'] or '')[:2000]),
+        'level': redact(str(row['level'] or '')[:2000]),
+        'facility': redact(str(row['facility'] or 'user')[:200]),
+        'message': redact(str(row['message'] or '')[:2000]),
+        'occurrences': occ_count,
+        'oldest_timestamp': redact(oldest_ts[:2000]),
+    }
+    return [entry], occ_count
 
 
 def redact(text):
@@ -106,24 +162,29 @@ async def preview(body: Filters, request: Request):
     for token in list(_snapshots):
         if now - _snapshots[token]['created'] > 600:
             del _snapshots[token]
-    rows, total = await asyncio.to_thread(get_logs, per_page=body.limit, level=body.level, host=body.host, app=body.app,
-        search=body.search, hours=body.hours, since=body.since, until=body.until,
-        exclude_hosts=body.exclude_hosts, exclude_levels=body.exclude_levels,
-        sort_by='received', sort_order='desc', warning_only=True)
-    grouped = {}
-    for row in rows:
-        entry = {key: redact(str(row.get(key, ''))[:2000]) for key in ('timestamp', 'host', 'app', 'level', 'message')}
-        identity = tuple(entry[key] for key in ('host', 'app', 'level', 'message'))
-        if identity in grouped:
-            grouped[identity]['occurrences'] += 1
-            grouped[identity]['oldest_timestamp'] = entry['timestamp']
-        else:
-            grouped[identity] = dict(entry, occurrences=1, oldest_timestamp=entry['timestamp'])
-    entries = []
-    for entry in grouped.values():
-        if len(json.dumps(entries + [entry], ensure_ascii=False)) > 60000:
-            break
-        entries.append(entry)
+    if body.log_id is not None:
+        entries, total = await asyncio.to_thread(_load_single_log_entries, body.log_id)
+        if not entries:
+            return {'token': None, 'count': 0, 'total': 0, 'preview': 'Die ausgewählte Meldung wurde nicht gefunden.'}
+    else:
+        rows, total = await asyncio.to_thread(get_logs, per_page=body.limit, level=body.level, host=body.host, app=body.app,
+            search=body.search, hours=body.hours, since=body.since, until=body.until,
+            exclude_hosts=body.exclude_hosts, exclude_levels=body.exclude_levels,
+            sort_by='received', sort_order='desc', warning_only=True)
+        grouped = {}
+        for row in rows:
+            entry = {key: redact(str(row.get(key, ''))[:2000]) for key in ('timestamp', 'host', 'app', 'level', 'message')}
+            identity = tuple(entry[key] for key in ('host', 'app', 'level', 'message'))
+            if identity in grouped:
+                grouped[identity]['occurrences'] += 1
+                grouped[identity]['oldest_timestamp'] = entry['timestamp']
+            else:
+                grouped[identity] = dict(entry, occurrences=1, oldest_timestamp=entry['timestamp'])
+        entries = []
+        for entry in grouped.values():
+            if len(json.dumps(entries + [entry], ensure_ascii=False)) > 60000:
+                break
+            entries.append(entry)
     count = sum(entry['occurrences'] for entry in entries)
     if not entries:
         return {'token': None, 'count': 0, 'total': total, 'preview': 'Keine Warnungen oder Fehler für diese Filter gefunden.'}

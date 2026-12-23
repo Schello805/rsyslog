@@ -629,14 +629,20 @@
                     <button type="button" onclick="modalCreateAlertRule()" class="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-xs text-amber-800 border border-amber-200 transition">Als Alarmregel anlegen →</button>
                 </div>
             </div>
-            <div class="flex justify-end space-x-2 pt-2 border-t border-slate-200">
-                <button type="button" onclick="copyModalMessage()" class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs text-slate-800 border border-slate-300 flex items-center space-x-1.5 transition">
-                    <i data-lucide="copy" class="w-3.5 h-3.5"></i>
-                    <span>Nachricht kopieren</span>
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
+                <button type="button" id="modal-ai-analyze" onclick="modalAnalyzeWithAi()" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-violet-700 hover:bg-violet-600 text-xs font-semibold text-white shadow-sm transition">
+                    <i data-lucide="sparkles" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                    <span>Mit KI analysieren</span>
                 </button>
-                <button type="button" onclick="closeDetailModal()" class="px-4 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-xs text-white transition">
-                    Schließen
-                </button>
+                <div class="flex items-center gap-2 ml-auto">
+                    <button type="button" onclick="copyModalMessage()" class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs text-slate-800 border border-slate-300 inline-flex items-center gap-1.5 transition">
+                        <i data-lucide="copy" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                        <span>Nachricht kopieren</span>
+                    </button>
+                    <button type="button" onclick="closeDetailModal()" class="px-4 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-xs font-medium text-white transition">
+                        Schließen
+                    </button>
+                </div>
             </div>
         </div>
     </div>
@@ -3100,6 +3106,13 @@
             window.location.href = `/settings?${params.toString()}#message-rules`;
         }
 
+        function modalAnalyzeWithAi() {
+            if (!activeModalLog) return;
+            if (typeof window.openModalAiAnalysis === 'function') {
+                window.openModalAiAnalysis(activeModalLog);
+            }
+        }
+
         // Test Log Modal
         function openTestLogModal() {
             document.getElementById('test-log-modal').classList.remove('hidden');
@@ -3425,18 +3438,49 @@
         });
     </script>
     <script src="/assets/update-footer.js" defer></script>
-<dialog id="ai-dialog" class="bg-white text-slate-900 border rounded-2xl p-6 w-full max-w-3xl shadow-xl" style="max-height:90vh;overflow:auto">
-<div class="flex justify-between gap-4"><h2 class="font-semibold text-lg">Warnungen analysieren</h2><button type="button" id="ai-close" aria-label="Analyse schließen">Schließen</button></div>
-<p class="my-3 text-sm">Aktive Filter und Host-Ausschlüsse gelten. Analysiert werden nur WARN, ERROR und kritische Meldungen, höchstens die 100 neuesten Treffer. Gleiche Meldungen werden mit ihrer Häufigkeit zusammengefasst. Prüfe die Vorschau auf vertrauliche Inhalte. Vorhandene Analysen für dieselbe Auswahl werden mit Datum wieder angezeigt. Nur „Erneut analysieren“ startet dann einen neuen API-Aufruf. Die letzten 20 vollständigen Analysen werden bis zu 7 Tage auf diesem Server gespeichert. Die Anfrage kann API-Kosten verursachen. Vorschläge vor Ausführung prüfen.</p>
-<label for="ai-provider">Anbieter</label><select id="ai-provider" class="border rounded-lg p-2"><option value="openai">OpenAI</option><option value="gemini">Gemini</option></select>
-<label class="block my-3 text-sm">Auswahlgröße <select id="ai-sample-limit" class="border rounded-lg p-2"><option value="25">25 neueste Meldungen</option><option value="50">50 neueste Meldungen</option><option value="100" selected>100 neueste Meldungen</option></select></label>
-<p id="ai-summary" role="status" class="my-3 text-sm"></p>
-<p id="ai-empty-hint" role="status" class="my-3 text-sm text-amber-800" hidden></p>
-<button type="button" id="ai-clear-level" class="border rounded-lg p-2 text-sm text-sky-700" hidden>Schweregradfilter aufheben und Vorschau laden</button>
-<details open><summary class="cursor-pointer">Diese Daten werden gesendet</summary><pre id="ai-preview" class="whitespace-pre-wrap break-words text-xs bg-slate-50 p-3 rounded-lg max-h-64 overflow-auto"></pre></details>
-<button type="button" id="ai-copy" disabled class="my-3 mr-2 border rounded-lg px-4 py-2 text-sky-700 disabled:opacity-40">Meldungen kopieren</button><p id="ai-copy-status" role="status" class="text-sm"></p>
-<button type="button" id="ai-send" disabled class="my-4 px-4 py-2 rounded-lg bg-violet-700 text-white disabled:opacity-40">Vorschau senden & analysieren</button>
-<p id="ai-result-status" role="status" class="text-sm"></p><pre id="ai-result" class="whitespace-pre-wrap break-words text-sm leading-relaxed"></pre>
+<dialog id="ai-dialog" aria-labelledby="ai-dialog-title" class="bg-white text-slate-900 border border-slate-200 rounded-2xl p-6 w-full max-w-3xl shadow-xl space-y-4" style="max-height:90vh;overflow:auto">
+    <div class="flex items-center justify-between gap-4 border-b border-slate-100 pb-3">
+        <h2 id="ai-dialog-title" class="font-semibold text-base sm:text-lg text-slate-900">Warnungen analysieren</h2>
+        <button type="button" id="ai-close" aria-label="Analyse schließen" class="text-xs text-slate-500 hover:text-slate-900">Schließen</button>
+    </div>
+
+    <div id="ai-modal-scope-bar" hidden class="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-2 text-xs" role="group" aria-label="Analyse-Umfang">
+        <span class="text-slate-500 font-medium px-1">Umfang:</span>
+        <button type="button" id="ai-scope-single" aria-pressed="true" class="filter-pill-btn">Nur diese Meldung</button>
+        <button type="button" id="ai-scope-host" aria-pressed="false" class="filter-pill-btn">Alle Warnungen dieses Hosts (24 h)</button>
+    </div>
+
+    <p class="text-xs text-slate-600 leading-relaxed">Prüfe die Vorschau vor dem Senden auf vertrauliche Inhalte. Vorhandene Analysen für dieselbe Auswahl werden sofort aus dem lokalen Zwischenspeicher geladen (bis zu 7 Tage, max. 20 Analysen); nur „Erneut analysieren“ löst einen neuen API-Aufruf aus. Vorschläge vor Ausführung prüfen.</p>
+
+    <div class="flex flex-wrap items-end gap-3">
+        <div>
+            <label for="ai-provider" class="filter-field-label"><span>KI-Anbieter</span></label>
+            <select id="ai-provider" class="filter-control filter-control-sm sm:w-64"><option value="openai">OpenAI</option><option value="gemini">Gemini</option></select>
+        </div>
+        <div id="ai-sample-limit-wrap">
+            <label for="ai-sample-limit" class="filter-field-label"><span>Auswahlgröße</span></label>
+            <select id="ai-sample-limit" class="filter-control filter-control-sm sm:w-52"><option value="25">25 neueste Meldungen</option><option value="50">50 neueste Meldungen</option><option value="100" selected>100 neueste Meldungen</option></select>
+        </div>
+    </div>
+
+    <p id="ai-summary" role="status" class="text-xs font-medium text-slate-700"></p>
+    <p id="ai-empty-hint" role="status" class="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3" hidden></p>
+    <button type="button" id="ai-clear-level" class="px-3 py-1.5 border border-sky-200 bg-sky-50 hover:bg-sky-100 rounded-lg text-xs font-medium text-sky-800 transition" hidden>Schweregradfilter aufheben und Vorschau laden</button>
+
+    <details class="border border-slate-200 rounded-xl bg-slate-50/50 p-3">
+        <summary class="cursor-pointer text-xs font-medium text-slate-700">Diese Daten werden gesendet (Vorschau)</summary>
+        <pre id="ai-preview" class="mt-2 whitespace-pre-wrap break-words text-xs bg-white border border-slate-200 p-3 rounded-lg max-h-56 overflow-auto font-mono text-slate-700"></pre>
+    </details>
+
+    <div class="flex flex-wrap items-center gap-2.5 pt-1">
+        <button type="button" id="ai-send" disabled class="px-4 py-2 rounded-lg bg-violet-700 hover:bg-violet-600 text-white text-xs font-semibold shadow-sm disabled:opacity-40 transition">Vorschau senden &amp; analysieren</button>
+        <button type="button" id="ai-copy" disabled class="border border-slate-200 bg-white hover:bg-slate-50 rounded-lg px-3.5 py-2 text-xs font-medium text-sky-700 disabled:opacity-40 transition">Meldungen kopieren</button>
+    </div>
+    <p id="ai-copy-status" role="status" class="text-xs text-emerald-700"></p>
+    <p id="ai-result-status" role="status" class="text-xs text-slate-600 font-medium"></p>
+    <div id="ai-result-wrap" hidden class="rounded-xl border border-violet-200 bg-violet-50/30 p-4">
+        <pre id="ai-result" class="whitespace-pre-wrap break-words text-sm text-slate-800 leading-relaxed font-sans"></pre>
+    </div>
 </dialog>
 <script src="/assets/ai-analysis.js" defer></script>
 <script src="/assets/incidents.js" defer></script>

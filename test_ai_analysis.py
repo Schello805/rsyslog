@@ -161,6 +161,39 @@ class AIAnalysisTests(unittest.TestCase):
             self.assertEqual(ai._snapshots[data['token']]['payload'], data['preview'])
         self.run_api(check)
 
+    def test_single_log_preview_from_detail_modal_redacts_and_counts_occurrences(self):
+        import json
+        database.set_host_alias('192.168.1.201', 'mailarchive')
+        database.insert_log(host='192.168.1.50', app='other', level='CRITICAL', message='unrelated critical')
+        first = database.insert_log(
+            host='192.168.1.201', app='ba918aa9eb7f', level='INFO',
+            message='checkpoint complete token=topsecret', raw='raw-secret-header',
+        )
+        second = database.insert_log(
+            host='192.168.1.201', app='ba918aa9eb7f', level='INFO',
+            message='checkpoint complete token=topsecret', raw='raw-secret-header',
+        )
+        async def check(client):
+            res = await client.post('/api/ai/preview', json={'log_id': second['id']})
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertIsNotNone(data['token'])
+            self.assertEqual(data['count'], 2)
+            self.assertEqual(data['groups'], 1)
+            self.assertNotIn('topsecret', data['preview'])
+            self.assertNotIn('raw-secret-header', data['preview'])
+            self.assertNotIn('unrelated critical', data['preview'])
+            parsed = json.loads(data['preview'])
+            self.assertEqual(len(parsed), 1)
+            self.assertIn('mailarchive (192.168.1.201)', parsed[0]['host'])
+            self.assertEqual(parsed[0]['occurrences'], 2)
+
+            missing = await client.post('/api/ai/preview', json={'log_id': 999999})
+            self.assertEqual(missing.status_code, 200)
+            self.assertIsNone(missing.json()['token'])
+            self.assertEqual(missing.json()['count'], 0)
+        self.run_api(check)
+
     def test_provider_payloads_and_plain_text_result(self):
         async def check(client):
             ai._snapshots['test'] = {'created': time.monotonic(), 'payload': 'preview-data', 'count': 1}

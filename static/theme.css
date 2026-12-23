@@ -12,7 +12,8 @@ header { box-shadow:0 1px 10px rgb(15 23 42 / 4%); }
 ::-webkit-scrollbar-track { background:#edf2f7; }
 ::-webkit-scrollbar-thumb { background:#b6c2d1; border:2px solid #edf2f7; border-radius:6px; }
 ::-webkit-scrollbar-thumb:hover { background:#94a3b8; }
-dialog::backdrop { background:rgb(15 23 42 / 30%); backdrop-filter:blur(3px); }
+dialog:modal { overscroll-behavior:contain; }
+dialog::backdrop { background:rgb(15 23 42 / 30%); backdrop-filter:blur(3px); overflow:hidden; overscroll-behavior:contain; }
 input[type="checkbox"], progress { accent-color:#0369a1; }
 :focus-visible { outline:2px solid #0284c7; outline-offset:3px; }
 /* Severity colors are paired with explicit labels, never color alone. */
@@ -181,7 +182,7 @@ main, main section, main .grid > *, header a, footer > div { min-width:0; }
 @media (hover: hover) {
     .filter-pill-btn:hover { background:#f1f5f9; border-color:#cbd5e1; color:#0f172a; }
 }
-.filter-pill-btn[data-active], .filter-pill-btn[aria-expanded="true"], .filter-dropdown[open] > summary.filter-pill-btn { background:#eff6ff; border-color:#93c5fd; color:#0369a1; }
+.filter-pill-btn[data-active], .filter-pill-btn[aria-expanded="true"], .filter-pill-btn[aria-pressed="true"], .filter-dropdown[open] > summary.filter-pill-btn { background:#eff6ff; border-color:#93c5fd; color:#0369a1; }
 .filter-chevron { width:13px; height:13px; color:#64748b; flex:none; }
 @media (prefers-reduced-motion: no-preference) {
     .filter-chevron { transition:transform .15s ease; }
