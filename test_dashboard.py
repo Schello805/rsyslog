@@ -289,6 +289,72 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(database.get_logs(level='ERROR_CRITICAL', hours=24)[1], 0)
         self.assertEqual(database.get_logs(level='ERROR_CRITICAL')[1], 1)
 
+    def test_attention_deduplicates_bursts_and_exposes_receipt_time(self):
+        for _ in range(4):
+            database.insert_log(
+                '192.0.2.15', 'smartd', 'CRITICAL',
+                'Device: /dev/sdb [SAT], Failed SMART usage Attribute: 184 End-to-End_Error.',
+                timestamp='2026-12-21T15:43:10+00:00',
+            )
+        for _ in range(2):
+            database.insert_log(
+                '192.0.2.15', 'smartd', 'CRITICAL',
+                'Device: /dev/sdb [SAT], 1 Offline uncorrectable sectors',
+            )
+        database.insert_log('192.0.2.16', 'sshd', 'ERROR', 'Connection reset by peer')
+        result = database.get_dashboard_summary()
+        self.assertEqual(len(result['attention']), 3)
+        self.assertEqual(result['attention'][0]['repeat_count'], 2)
+        self.assertEqual(result['attention'][1]['repeat_count'], 4)
+        self.assertTrue(result['attention'][1]['received_at'])
+        self.assertNotEqual(result['attention'][1]['received_at'], '2026-12-21T15:43:10+00:00')
+        self.assertEqual(result['attention'][2]['host'], '192.0.2.16')
+
+    def test_dashboard_cache_expires_stale_snapshots_and_filters_old_attention(self):
+        import subprocess
+        script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const store = new Map();
+const storage = {
+    getItem: k => store.has(k) ? store.get(k) : null,
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: k => store.delete(k),
+};
+const ctx = { window: {} };
+vm.runInNewContext(fs.readFileSync('static/dashboard-cache.js', 'utf8'), ctx);
+const DC = ctx.window.DashboardCache;
+const now = Date.parse('2026-12-23T18:19:00Z');
+const twoDaysAgo = Date.parse('2026-12-21T16:43:10Z');
+const base = {
+    known_hosts: 1, recent_hosts: 1, logs_24h: 10, error_only_24h: 0, critical_24h: 1,
+    warnings_24h: 0, open_incidents: 1, heartbeat_hosts: 1, offline_hosts: 0,
+    measured_at: twoDaysAgo / 1000,
+    ingestion: { logs_last_minute: 1, logs_per_minute_5m: 1 },
+    storage_policy: { message: 'ok' },
+    hosts: [{ host: '192.0.2.1', status: 'online', log_count: 10, errors_24h: 1 }],
+    latest: [],
+    attention: [{ host: '192.0.2.1', app: 'smartd', level: 'CRITICAL', message: 'disk', timestamp: '2026-12-21T16:43:10Z' }],
+};
+// 1. A 2-day-old snapshot must be rejected and evicted immediately
+DC.save(storage, base, twoDaysAgo);
+if (DC.load(storage, now) !== null) throw new Error('Stale 2-day snapshot should be rejected');
+// 2. Even within the 15-min cache TTL, any >24h entry in attention must be stripped
+const recentSave = Object.assign({}, base, {
+    measured_at: (now - 60_000) / 1000,
+    attention: [
+        { host: '192.0.2.1', app: 'smartd', level: 'CRITICAL', message: 'stale', timestamp: '2026-12-21T16:43:10Z' },
+        { host: '192.0.2.1', app: 'smartd', level: 'ERROR', message: 'fresh', timestamp: '2026-12-23T18:10:00Z' },
+    ],
+});
+DC.save(storage, recentSave, now - 60_000);
+const loaded = DC.load(storage, now);
+if (!loaded || loaded.attention.length !== 1 || loaded.attention[0].message !== 'fresh') {
+    throw new Error('Expected stale >24h attention event to be filtered out');
+}
+"""
+        subprocess.run(['node', '-e', script], check=True)
+
     def test_dashboard_api_and_time_filtered_logs(self):
         import asyncio
         import httpx

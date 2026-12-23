@@ -2652,17 +2652,34 @@
             });
         }
 
-        function renderOverviewEvents(id, logs, empty) {
+        function renderOverviewEvents(id, logs, empty, { maxAgeMs = 0, referenceNowMs = Date.now() } = {}) {
             const container = document.getElementById(id);
             container.replaceChildren();
-            if (!logs.length) { const text = document.createElement('p'); text.className = 'text-sm text-slate-600 py-4'; text.textContent = empty; container.append(text); }
-            logs.forEach(log => {
+            const visibleLogs = maxAgeMs > 0
+                ? (logs || []).filter(log => {
+                    const raw = log && (log.received_at || log.timestamp);
+                    const ts = raw ? Date.parse(raw) : NaN;
+                    return !Number.isNaN(ts) && ts >= (referenceNowMs - maxAgeMs);
+                })
+                : (logs || []);
+            if (!visibleLogs.length) { const text = document.createElement('p'); text.className = 'text-sm text-slate-600 py-4'; text.textContent = empty; container.append(text); return; }
+            visibleLogs.forEach(log => {
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = `severity-card ${severityClass(log.level)} block w-full text-left rounded-xl p-3`;
                 const meta = document.createElement('p');
                 meta.className = 'text-xs font-semibold level-caption';
-                meta.textContent = `${log.level} · ${log.display_host || hostLabels[log.host] || log.host} · ${formatTimestamp(log.timestamp)}`;
+                const primaryTime = log.received_at || log.timestamp;
+                let timeLabel = formatTimestamp(primaryTime);
+                if (log.received_at && log.timestamp && log.received_at !== log.timestamp) {
+                    const rMs = Date.parse(log.received_at);
+                    const tMs = Date.parse(log.timestamp);
+                    if (!Number.isNaN(rMs) && !Number.isNaN(tMs) && Math.abs(rMs - tMs) > 10 * 60 * 1000) {
+                        timeLabel += ` (Geräteuhr: ${formatTimestamp(log.timestamp)})`;
+                    }
+                }
+                const repeatSuffix = log.repeat_count > 1 ? ` · ${log.repeat_count}×` : '';
+                meta.textContent = `${log.level} · ${log.display_host || hostLabels[log.host] || log.host} · ${timeLabel}${repeatSuffix}`;
                 const message = document.createElement('p');
                 message.className = 'text-sm text-slate-700 mt-1 truncate'; message.textContent = log.message;
                 button.append(meta, message); button.addEventListener('click', () => openDetailModal(log)); container.append(button);
@@ -2714,7 +2731,13 @@
                 document.getElementById('onboarding-hint').hidden = (data.known_hosts > 0 || pendingList.length > 0);
                 document.getElementById('udp-dropped').textContent = data.udp_dropped ? `${data.udp_dropped} UDP-Meldungen seit Start wegen Überlast verworfen` : '';
                 if (activeWorkflow() === 'overview') {
-                renderOverviewEvents('overview-attention', data.attention, 'Keine kritischen Ereignisse, Fehler oder Warnungen in den letzten 24 Stunden.');
+                const refNowMs = saved ? Date.now() : (data.measured_at ? data.measured_at * 1000 : Date.now());
+                renderOverviewEvents(
+                    'overview-attention',
+                    data.attention,
+                    'Keine kritischen Ereignisse, Fehler oder Warnungen in den letzten 24 Stunden.',
+                    { maxAgeMs: 24 * 60 * 60 * 1000, referenceNowMs: refNowMs }
+                );
                 renderOverviewEvents('overview-latest', data.latest, 'Noch keine Ereignisse vorhanden.');
                 const overviewDevices = document.getElementById('overview-devices'); overviewDevices.replaceChildren();
                 data.hosts.slice(0, 6).forEach(host => overviewDevices.append(deviceCard(host)));
@@ -2727,9 +2750,12 @@
                     renderUnassignedHosts(data.unassigned_hosts || []);
                     renderRejectedHosts(data.rejected_hosts || []);
                 }
+            const clockDriftNote = (!saved && data.measured_at && Math.abs(Date.now() / 1000 - data.measured_at) > 900)
+                ? ' · ⚠️ Serveruhr weicht um mehr als 15 Minuten von der Browserzeit ab'
+                : '';
             document.getElementById('dashboard-updated').textContent = saved
-                ? `Gespeicherter Stand vom ${dashboardTime(data)} · wird im Hintergrund aktualisiert …`
-                : `Stand ${dashboardTime(data)} · automatische Aktualisierung alle 10 Sekunden`;
+                ? `Zwischenstand vom ${dashboardTime(data)} · wird im Hintergrund aktualisiert …`
+                : `Stand ${dashboardTime(data)} · automatische Aktualisierung alle 10 Sekunden${clockDriftNote}`;
         }
         function restoreDashboard() {
             if (!['overview','devices'].includes(activeWorkflow())) return;
@@ -2779,7 +2805,7 @@
                 document.getElementById('dashboard-updated').textContent = lastDashboardData
                     ? `Gespeicherter Stand vom ${dashboardTime(lastDashboardData)} · Aktualisierung fehlgeschlagen. Daten können veraltet sein; neuer Versuch automatisch.`
                     : 'Überblick konnte nicht geladen werden. Neuer Versuch automatisch; noch kein gespeicherter Stand vorhanden.';
-                if (!document.hidden && !lastDashboardData) {
+                if (!document.hidden) {
                     dashboardRetryTimer = setTimeout(() => fetchStats({ force: true }), 2500);
                 }
             } finally {

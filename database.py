@@ -50,6 +50,7 @@ _settings_cache: Dict[str, Dict[str, str]] = {}
 _parsed_rules_cache: Dict[str, List[Dict[str, Any]]] = {}
 _approval_cache: Dict[str, Dict[str, str]] = {}
 _pending_touch_ts: Dict[Tuple[str, str], float] = {}
+_host_latest_cache: Dict[Tuple[str, str], Tuple[int, int, str, Optional[float]]] = {}
 
 
 def invalidate_settings_cache() -> None:
@@ -1450,15 +1451,46 @@ def get_dashboard_summary():
             if c > 0:
                 host_items.append((h, c))
 
+    db_key = str(config.DATABASE_PATH)
     for host, count in host_items:
         if count <= 0:
             continue
-        latest = conn.execute(f"""SELECT COALESCE(NULLIF(received_at,''),timestamp) AS last_message,
-            CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity,
-            {RECEIPT_SQL} >= julianday('now','-15 minutes') AS recent
-            FROM logs WHERE host=? AND app <> 'host-monitor' ORDER BY id DESC LIMIT 1""", (host,)).fetchone()
-        if latest is not None:
-            hosts[host] = dict(host=host, log_count=count, errors_24h=errors_by_host.get(host,0), **dict(latest))
+        top = conn.execute(
+            "SELECT id, app, COALESCE(NULLIF(received_at,''),timestamp) AS last_message, "
+            "CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity "
+            "FROM logs WHERE host=? ORDER BY id DESC LIMIT 1",
+            (host,),
+        ).fetchone()
+        if top is None:
+            continue
+        if top['app'] != 'host-monitor':
+            last_msg = top['last_message']
+            last_act = top['last_activity']
+        else:
+            cache_key = (db_key, host)
+            cached = _host_latest_cache.get(cache_key)
+            if cached and cached[0] == top['id'] and cached[1] == count:
+                last_msg, last_act = cached[2], cached[3]
+            else:
+                non_mon = conn.execute(
+                    "SELECT COALESCE(NULLIF(received_at,''),timestamp) AS last_message, "
+                    "CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity "
+                    "FROM logs WHERE host=? AND app <> 'host-monitor' ORDER BY id DESC LIMIT 1",
+                    (host,),
+                ).fetchone()
+                if non_mon is None:
+                    continue
+                last_msg, last_act = non_mon['last_message'], non_mon['last_activity']
+                _host_latest_cache[cache_key] = (top['id'], count, last_msg, last_act)
+        is_recent = int(last_act is not None and (now - float(last_act)) <= 900)
+        hosts[host] = dict(
+            host=host,
+            log_count=count,
+            errors_24h=errors_by_host.get(host, 0),
+            last_message=last_msg,
+            last_activity=last_act,
+            recent=is_recent,
+        )
     from resource_metrics import latest as latest_resources
     resources = latest_resources(conn)
     for host, sample in resources.items():
@@ -1517,19 +1549,31 @@ def get_dashboard_summary():
             return []
         id_clause = ' AND id >= ?' if min_id is not None else ''
         id_params = (min_id,) if min_id is not None else ()
-        query = f"""SELECT id,timestamp,host,app,level,facility,message,COALESCE(raw, message) AS raw,metadata
+        query = f"""SELECT id,timestamp,COALESCE(NULLIF(received_at,''),timestamp) AS received_at,host,app,level,facility,message,COALESCE(raw, message) AS raw,metadata
             FROM logs WHERE NOT (app='resource-monitor' AND message='HEARTBEAT'){id_clause} {extra}"""
         if prioritize:
             # 2-column (level, rowid) backwards range seek stopping at min_recent_id.
-            rows = []
+            raw_rows = []
             ranks = {'EMERGENCY': 0, 'ALERT': 1, 'CRITICAL': 2, 'ERROR': 3, 'WARN': 4, 'WARNING': 4}
             for level in ranks:
-                rows.extend(conn.execute(query + ' AND level=? ORDER BY id DESC LIMIT 6', (*id_params, level)).fetchall())
-            rows.sort(key=lambda row: (ranks[row['level']], -row['id']))
-            rows = rows[:6]
+                raw_rows.extend(conn.execute(query + ' AND level=? ORDER BY id DESC LIMIT 40', (*id_params, level)).fetchall())
+            raw_rows.sort(key=lambda row: (ranks[row['level']], -row['id']))
+            grouped: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+            ordered: List[Dict[str, Any]] = []
+            for row in raw_rows:
+                sig = (row['host'], row['app'], row['level'], row['message'])
+                existing = grouped.get(sig)
+                if existing is not None:
+                    existing['repeat_count'] += 1
+                else:
+                    item = dict(row)
+                    item['repeat_count'] = 1
+                    grouped[sig] = item
+                    ordered.append(item)
+            result = ordered[:6]
         else:
             rows = conn.execute(query + ' ORDER BY id DESC LIMIT 6', id_params).fetchall()
-        result = [dict(row) for row in rows]
+            result = [dict(row) for row in rows]
         for entry in result:
             entry['display_host'] = aliases.get(entry['host'], entry['host'])
             entry['metadata'] = json.loads(entry['metadata'] or '{}')
