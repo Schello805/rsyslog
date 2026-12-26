@@ -51,6 +51,7 @@ _parsed_rules_cache: Dict[str, List[Dict[str, Any]]] = {}
 _approval_cache: Dict[str, Dict[str, str]] = {}
 _pending_touch_ts: Dict[Tuple[str, str], float] = {}
 _host_latest_cache: Dict[Tuple[str, str], Tuple[int, int, str, Optional[float]]] = {}
+_reported_name_cache: Dict[Tuple[str, str], Tuple[int, Optional[str]]] = {}
 
 
 def invalidate_settings_cache() -> None:
@@ -1378,6 +1379,8 @@ def clear_all_logs() -> int:
         conn.execute("DELETE FROM incidents")
         conn.execute("DELETE FROM analysis_cache")
         _install_log_counter_triggers(conn)
+    _host_latest_cache.clear()
+    _reported_name_cache.clear()
     from metrics_cache import invalidate
     invalidate()
     return count
@@ -1452,9 +1455,27 @@ def get_dashboard_summary():
                 host_items.append((h, c))
 
     db_key = str(config.DATABASE_PATH)
+    if len(_host_latest_cache) > 4096:
+        _host_latest_cache.clear()
+    use_covering_fastpath = get_total_logs_count_fast(conn) >= 5000
     for host, count in host_items:
         if count <= 0:
             continue
+        cache_key = (db_key, host)
+        if use_covering_fastpath:
+            max_id_row = conn.execute("SELECT MAX(id) FROM logs WHERE host=?", (host,)).fetchone()
+            max_host_id = max_id_row[0] if max_id_row else None
+            if max_host_id is None:
+                continue
+            cached = _host_latest_cache.get(cache_key)
+            if cached and cached[0] == max_host_id and cached[1] == count:
+                last_msg, last_act = cached[2], cached[3]
+                is_recent = int(last_act is not None and (now - float(last_act)) <= 900)
+                hosts[host] = dict(
+                    host=host, log_count=count, errors_24h=errors_by_host.get(host, 0),
+                    last_message=last_msg, last_activity=last_act, recent=is_recent,
+                )
+                continue
         top = conn.execute(
             "SELECT id, app, COALESCE(NULLIF(received_at,''),timestamp) AS last_message, "
             "CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity "
@@ -1466,8 +1487,8 @@ def get_dashboard_summary():
         if top['app'] != 'host-monitor':
             last_msg = top['last_message']
             last_act = top['last_activity']
+            _host_latest_cache[cache_key] = (top['id'], count, last_msg, last_act)
         else:
-            cache_key = (db_key, host)
             cached = _host_latest_cache.get(cache_key)
             if cached and cached[0] == top['id'] and cached[1] == count:
                 last_msg, last_act = cached[2], cached[3]
@@ -1630,9 +1651,22 @@ def get_reported_source_names():
         from host_resolution import reported_hostname
         from ipaddress import ip_address
         conn = get_db_connection()
+        db_key = str(config.DATABASE_PATH)
+        if len(_reported_name_cache) > 4096:
+            _reported_name_cache.clear()
         result = {}
         for host in get_distinct_hosts(conn):
             if not is_source_ip(host):
+                continue
+            max_row = conn.execute('SELECT MAX(id) FROM logs WHERE host=?', (host,)).fetchone()
+            max_id = max_row[0] if max_row else None
+            if max_id is None:
+                continue
+            ck = (db_key, host)
+            cached = _reported_name_cache.get(ck)
+            if cached and cached[0] == max_id:
+                if cached[1]:
+                    result[host] = cached[1]
                 continue
             names = {}
             for log in conn.execute('SELECT metadata FROM logs WHERE host=? ORDER BY id DESC LIMIT 5', (host,)):
@@ -1645,10 +1679,12 @@ def get_reported_source_names():
                         names.setdefault(name.casefold(),name)
                 except (ValueError,TypeError):
                     continue
-            if len(names) == 1:
-                result[host] = next(iter(names.values()))
+            resolved = next(iter(names.values())) if len(names) == 1 else None
+            _reported_name_cache[ck] = (max_id, resolved)
+            if resolved:
+                result[host] = resolved
         return result
-    return snapshot('reported_source_names', 120, collect)
+    return snapshot('reported_source_names', 600, collect)
 
 
 def get_host_aliases():

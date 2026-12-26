@@ -349,15 +349,8 @@ async def api_hosts():
 
 @app.get("/api/dashboard")
 async def api_dashboard():
-    def collect():
-        from database import get_dashboard_summary, get_ingestion_metrics
-        from storage_policy import status
-        summary = get_dashboard_summary()
-        summary['ingestion'] = get_ingestion_metrics()
-        summary['storage_policy'] = status()
-        summary['measured_at'] = time.time()
-        return summary
-    summary = await asyncio.to_thread(snapshot, 'dashboard', 10, collect)
+    from monitoring import collect_dashboard_payload
+    summary = await asyncio.to_thread(snapshot, 'dashboard', 10, collect_dashboard_payload, 180)
     summary['udp_dropped'] = server_manager.dropped
     return summary
 

@@ -2783,8 +2783,12 @@
         async function fetchStats({ force = false, wake = false, replaceInFlight = false } = {}) {
             if (document.hidden || !['overview', 'devices'].includes(activeWorkflow())) return;
             const now = Date.now();
-            const staleActive = dashboardRequestController && (now - dashboardRequestStartedAt > 30000);
-            const preSleepActive = wake && dashboardRequestController && (dashboardRequestStartedAt <= lastSleepOrHideAt);
+            const timeoutMs = lastDashboardData ? 25000 : 12000;
+            const staleActive = dashboardRequestController && (now - dashboardRequestStartedAt > timeoutMs);
+            const preSleepActive = wake && dashboardRequestController && (
+                (lastSleepOrHideAt > 0 && dashboardRequestStartedAt <= lastSleepOrHideAt)
+                || (now - dashboardRequestStartedAt > 8000)
+            );
             if (dashboardRequestController) {
                 // Never abort a young, actively running post-wake request unless an explicit mutation requires fresh state.
                 if (!replaceInFlight && !staleActive && !preSleepActive) return;
@@ -2792,10 +2796,14 @@
                 dashboardRequestController = null;
             }
             if (dashboardRetryTimer) { clearTimeout(dashboardRetryTimer); dashboardRetryTimer = null; }
+            if (!lastDashboardData) {
+                const updatedEl = document.getElementById('dashboard-updated');
+                if (updatedEl && !updatedEl.textContent) updatedEl.textContent = 'Überblick wird vom Server geladen …';
+            }
             const controller = new AbortController();
             dashboardRequestController = controller;
             dashboardRequestStartedAt = now;
-            const timer = setTimeout(() => controller.abort(), 30000);
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
                 const response = await fetch('/api/dashboard', {cache:'no-store', signal:controller.signal});
                 if (!response.ok) throw new Error('Dashboard konnte nicht geladen werden');
@@ -2810,9 +2818,9 @@
                 if (dashboardRequestController !== controller) return;
                 document.getElementById('dashboard-updated').textContent = lastDashboardData
                     ? `Gespeicherter Stand vom ${dashboardTime(lastDashboardData)} · Aktualisierung fehlgeschlagen. Daten können veraltet sein; neuer Versuch automatisch.`
-                    : 'Überblick konnte nicht geladen werden. Neuer Versuch automatisch; noch kein gespeicherter Stand vorhanden.';
+                    : 'Überblick wird geladen (Verbindung wird wiederhergestellt) … automatischer Neuversuch.';
                 if (!document.hidden) {
-                    dashboardRetryTimer = setTimeout(() => fetchStats({ force: true }), 2500);
+                    dashboardRetryTimer = setTimeout(() => fetchStats({ force: true, wake: true }), 2500);
                 }
             } finally {
                 clearTimeout(timer);
@@ -2911,9 +2919,10 @@
                 if (ws !== socket) return;
                 document.getElementById('status-indicator').className = 'w-2.5 h-2.5 rounded-full bg-emerald-500 live-pulse';
                 document.getElementById('status-text').innerText = 'Live verbunden';
-                if (wsWasDisconnected && !document.hidden) {
+                const needsInitialDashboard = ['overview', 'devices'].includes(activeWorkflow()) && !lastDashboardData && !dashboardRequestController;
+                if ((wsWasDisconnected || needsInitialDashboard) && !document.hidden) {
                     wsWasDisconnected = false;
-                    refreshActiveView(true);
+                    refreshActiveView(true, true);
                 } else {
                     wsWasDisconnected = false;
                 }
@@ -3404,8 +3413,21 @@
             initWebSocket();
 
             // Fixed refresh rate prevents access-log feedback and request amplification.
+            let lastWatchdogTickAt = Date.now();
             setInterval(() => {
+                const now = Date.now();
+                const jumped = (now - lastWatchdogTickAt) > 20000;
+                if (jumped) {
+                    // System sleep or long background tab freeze detected even if visibilitychange did not fire.
+                    lastSleepOrHideAt = lastWatchdogTickAt;
+                }
+                lastWatchdogTickAt = now;
                 if (document.hidden) return;
+                if (jumped) {
+                    loadVersionInfo();
+                    refreshActiveView(true, true);
+                    return;
+                }
                 fetchStats();
             }, 10000);
             setInterval(fetchFilters, 60000);
@@ -3423,13 +3445,29 @@
             });
             document.addEventListener('freeze', () => { lastSleepOrHideAt = Date.now(); });
             document.addEventListener('resume', () => resumeView(true));
-            window.addEventListener('pageshow', (event) => {
-                if (event.persisted) resumeView(true);
+            window.addEventListener('pageshow', () => {
+                if (!lastDashboardData || (Date.now() - lastDashboardSuccessAt > 10000)) resumeView(true);
             });
             window.addEventListener('online', () => resumeView(true));
             window.addEventListener('focus', () => {
-                if (Date.now() - lastDashboardSuccessAt > 10000 && !dashboardRequestController) resumeView(false);
+                const age = Date.now() - lastDashboardSuccessAt;
+                if (!lastDashboardData || age > 10000) resumeView(age > 30000 || !lastDashboardData);
             });
+            let lastInteractionCheckAt = 0;
+            const checkIdleTabOnInteract = () => {
+                const now = Date.now();
+                if (document.hidden || now - lastInteractionCheckAt < 3000) return;
+                lastInteractionCheckAt = now;
+                const key = activeWorkflow();
+                if ((key === 'overview' || key === 'devices') && (!lastDashboardData || now - lastDashboardSuccessAt > 20000)) {
+                    const stuckInFlight = dashboardRequestController && (now - dashboardRequestStartedAt > 10000);
+                    if (!dashboardRequestController || stuckInFlight) {
+                        fetchStats({ force: true, wake: true, replaceInFlight: stuckInFlight });
+                    }
+                }
+            };
+            window.addEventListener('pointerdown', checkIdleTabOnInteract, { passive: true });
+            window.addEventListener('keydown', checkIdleTabOnInteract, { passive: true });
             setInterval(() => {
                 if (logRequestController || !pendingLogRefresh || document.hidden || !isLiveStreamActive || location.hash !== '#logs') return;
                 pendingLogRefresh = false;

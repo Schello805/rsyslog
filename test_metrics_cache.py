@@ -31,6 +31,25 @@ class MetricsCacheTests(unittest.TestCase):
                 cache.snapshot('dashboard', 10, collect)
             self.assertEqual(cache.snapshot('dashboard', 10, collect), 3)
 
+    def test_stale_while_revalidate_returns_immediately_and_refreshes_in_background(self):
+        import time
+        calls = []
+        def collect():
+            calls.append(len(calls) + 1)
+            return {'rev': len(calls)}
+        with patch.object(cache, 'monotonic', return_value=100):
+            self.assertEqual(cache.refresh('dashboard', collect), {'rev': 1})
+        # At t=125 (age 25s > 10s fresh, but < 180s stale_seconds), SWR returns cached {'rev': 1} immediately
+        # and triggers a background refresh to {'rev': 2}.
+        with patch.object(cache, 'monotonic', return_value=125):
+            immediate = cache.snapshot('dashboard', 10, collect, stale_seconds=180)
+            self.assertEqual(immediate, {'rev': 1})
+            for _ in range(50):
+                if len(calls) >= 2 and not cache._refreshing:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(cache.snapshot('dashboard', 10, collect, stale_seconds=180), {'rev': 2})
+
 
 if __name__ == '__main__':
     unittest.main()
