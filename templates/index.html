@@ -1185,8 +1185,14 @@
 
         // Fetch logs from backend
         let logRequestStartedAt = 0;
+        let loadingSpinnerTimer = null;
         async function fetchLogs(page = 1, { isLiveTick = false } = {}) {
             if (logRequestController) logRequestController.abort();
+            if (!isLiveTick && histogramController) {
+                // Cancel any background histogram query so interactive filter clicks get exclusive SQLite I/O priority.
+                histogramController.abort();
+                histogramController = null;
+            }
             const controller = new AbortController();
             logRequestController = controller;
             logRequestStartedAt = Date.now();
@@ -1195,7 +1201,15 @@
                 timedOut = true;
                 controller.abort(new DOMException('Zeitüberschreitung beim Laden der Logs', 'TimeoutError'));
             }, 30000);
-            document.getElementById('logs-loading').classList.remove('hidden');
+            clearTimeout(loadingSpinnerTimer);
+            if (!isLiveTick) {
+                // Only display loading banner if query takes >140ms so fast index queries don't cause layout jitter.
+                loadingSpinnerTimer = setTimeout(() => {
+                    if (logRequestController === controller) {
+                        document.getElementById('logs-loading').classList.remove('hidden');
+                    }
+                }, 140);
+            }
             document.getElementById('logs-table').setAttribute('aria-busy', 'true');
             currentPage = page;
             const { sinceIso, untilIso, hasRange } = getCustomRangeIso();
@@ -1250,6 +1264,7 @@
             } finally {
                 clearTimeout(timer);
                 if (logRequestController === controller) {
+                    clearTimeout(loadingSpinnerTimer);
                     document.getElementById('logs-loading').classList.add('hidden');
                     document.getElementById('logs-table').setAttribute('aria-busy', 'false');
                     logRequestController = null;
@@ -2928,12 +2943,46 @@
                 }
             };
 
+            function doesLiveLogMatchCurrentFilters(newLog) {
+                if (!newLog || currentPage > 1) return false;
+                if (document.getElementById('filter-until')?.value) return false;
+                if (excludedHosts.has(newLog.host)) return false;
+                if (typeof isLevelExcluded === 'function' && isLevelExcluded(newLog.level)) return false;
+
+                const fLvl = document.getElementById('filter-level')?.value || 'ALL';
+                if (fLvl !== 'ALL') {
+                    const inLvl = String(newLog.level || 'INFO').toUpperCase().trim();
+                    if (fLvl === 'ERROR_CRITICAL') {
+                        if (!['ERROR', 'CRITICAL', 'ALERT', 'EMERGENCY'].includes(inLvl)) return false;
+                    } else if (fLvl === 'CRITICAL_ALL') {
+                        if (!['CRITICAL', 'ALERT', 'EMERGENCY'].includes(inLvl)) return false;
+                    } else if (fLvl === 'WARN') {
+                        if (!['WARN', 'WARNING'].includes(inLvl)) return false;
+                    } else if (inLvl !== fLvl) {
+                        return false;
+                    }
+                }
+
+                const fHost = document.getElementById('filter-host')?.value || 'ALL';
+                if (fHost !== 'ALL' && newLog.host !== fHost) return false;
+
+                const fApp = document.getElementById('filter-app')?.value || 'ALL';
+                if (fApp !== 'ALL' && newLog.app !== fApp) return false;
+
+                const fSearch = (document.getElementById('filter-search')?.value || '').trim().toLowerCase();
+                if (fSearch) {
+                    const hay = [newLog.message, newLog.host, newLog.display_host, hostLabels[newLog.host], newLog.app]
+                        .filter(Boolean).join(' ').toLowerCase();
+                    if (!hay.includes(fSearch)) return false;
+                }
+                return true;
+            }
+
             socket.onmessage = (event) => {
                 if (ws !== socket || !isLiveStreamActive) return;
                 try {
                     const newLog = JSON.parse(event.data);
-                    if (excludedHosts.has(newLog.host)) return;
-                    if (typeof isLevelExcluded === 'function' && isLevelExcluded(newLog.level)) return;
+                    if (!doesLiveLogMatchCurrentFilters(newLog)) return;
                     // Refresh in batches so the server keeps ordering and pagination correct.
                     pendingLogRefresh = true;
                 } catch (error) { console.error('WS parse error:', error); }

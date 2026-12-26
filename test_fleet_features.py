@@ -141,6 +141,37 @@ class FleetFeaturesAndLogQueryTests(unittest.TestCase):
         self.assertEqual(sum(b['error'] for b in buckets), 1)
         self.assertEqual(sum(b['info'] for b in buckets), 0)
 
+        # Covering-index histogram with exclude_hosts, host, app, and exclude_levels
+        excl_buckets = database.get_log_histogram(exclude_hosts=['192.0.2.31'])
+        self.assertEqual(sum(b['warn'] for b in excl_buckets), 0)
+        self.assertEqual(sum(b['error'] for b in excl_buckets), 1)
+        host_buckets = database.get_log_histogram(host='192.0.2.31', app='sshd')
+        self.assertEqual(sum(b['warn'] for b in host_buckets), 2)
+        self.assertEqual(sum(b['error'] for b in host_buckets), 0)
+
+        # Combined filters (CRITICAL_ALL + exclude_hosts + exclude_levels, host + level)
+        database.insert_log('192.0.2.99', 'onvif', 'CRITICAL', 'noisy camera', metadata={'source_ip': '192.0.2.99'})
+        database.insert_log('192.0.2.31', 'smartd', 'CRITICAL', 'disk sector bad', metadata={'source_ip': '192.0.2.31'})
+        crit_logs, crit_total = database.get_logs(
+            level='CRITICAL_ALL',
+            exclude_hosts=['192.0.2.99'],
+            exclude_levels=['DEBUG', 'INFO', 'NOTICE'],
+            sort_by='received',
+            sort_order='desc',
+        )
+        self.assertEqual(crit_total, 1)
+        self.assertEqual(crit_logs[0]['host'], '192.0.2.31')
+
+        # Excluding levels with level='ALL' expands to remaining levels via covering indexes
+        non_info_logs, non_info_total = database.get_logs(
+            level='ALL',
+            exclude_hosts=['192.0.2.99'],
+            exclude_levels=['DEBUG', 'INFO', 'NOTICE'],
+            sort_by='received',
+        )
+        self.assertEqual(non_info_total, 4)
+        self.assertTrue(all(l['host'] != '192.0.2.99' and l['level'] != 'INFO' for l in non_info_logs))
+
     def test_proxmox_rollout_scripts_and_self_skip(self):
         for sh_file in ('scripts/proxmox-rollout.sh', 'scripts/install-monitor.sh'):
             subprocess.run(['bash', '-n', sh_file], check=True)

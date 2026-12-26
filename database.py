@@ -797,6 +797,29 @@ def get_distinct_apps(conn=None) -> List[str]:
         return [r[0] for r in conn.execute("SELECT DISTINCT app FROM logs ORDER BY app ASC").fetchall() if r[0]]
 
 
+def get_distinct_levels(conn=None) -> List[str]:
+    """Fast O(K log N) Index Skip Scan on idx_logs_level unioned with standard RFC severities."""
+    standard = {'ALERT', 'CRITICAL', 'DEBUG', 'EMERGENCY', 'ERROR', 'INFO', 'NOTICE', 'WARN', 'WARNING'}
+    def _collect() -> List[str]:
+        c = get_db_connection()
+        query = """
+        WITH RECURSIVE distinct_levels(lvl) AS (
+            SELECT MIN(level) FROM logs WHERE level IS NOT NULL
+            UNION ALL
+            SELECT (SELECT MIN(level) FROM logs WHERE level > distinct_levels.lvl AND level IS NOT NULL)
+            FROM distinct_levels WHERE distinct_levels.lvl IS NOT NULL
+        )
+        SELECT lvl FROM distinct_levels WHERE lvl IS NOT NULL ORDER BY lvl ASC
+        """
+        try:
+            found = {r[0] for r in c.execute(query).fetchall() if r[0]}
+            return sorted(standard | found)
+        except Exception:
+            return sorted(standard)
+    from metrics_cache import snapshot
+    return sorted(standard | set(snapshot('distinct_levels', 60, _collect)))
+
+
 def get_total_logs_count_fast(conn=None) -> int:
     """Instant O(1) row count from log_counters (avoiding 10M-row index scans)."""
     if conn is None:
@@ -945,6 +968,225 @@ def _expand_level_filter(level: Optional[str], warning_only: bool) -> Optional[L
     return sorted(levels) if levels is not None else None
 
 
+def _expand_excluded_levels(exclude_levels: Optional[List[str]]) -> set:
+    expanded: set = set()
+    if not exclude_levels:
+        return expanded
+    for raw in exclude_levels:
+        if not raw or not raw.strip():
+            continue
+        elvl = raw.strip().upper()
+        if elvl in ('WARN', 'WARNING'):
+            expanded.update(['WARN', 'WARNING'])
+        elif elvl in ('CRITICAL', 'CRITICAL_ALL'):
+            expanded.update(['CRITICAL', 'ALERT', 'EMERGENCY'])
+        elif elvl == 'ERROR_CRITICAL':
+            expanded.update(['ERROR', 'CRITICAL', 'ALERT', 'EMERGENCY'])
+        else:
+            expanded.add(elvl)
+    return expanded
+
+
+def _covering_log_query(
+    conn: sqlite3.Connection,
+    *,
+    effective_levels: Optional[List[str]],
+    single_host: Optional[str],
+    single_app: Optional[str],
+    excluded_hosts: List[str],
+    min_id: Optional[int],
+    max_id: Optional[int],
+    time_conds: List[str],
+    time_params: List[Any],
+    direction: str,
+    offset: int,
+    per_page: int,
+    count_cap: int,
+) -> Optional[Tuple[List[sqlite3.Row], int]]:
+    """
+    Two-phase 100% covering-index filter & count resolver.
+    Scans only compact (level, id), (host, id), (app, id) B-trees with ZERO heap reads,
+    then fetches only the <= per_page winning rows by primary key.
+    """
+    if effective_levels is not None and not effective_levels:
+        return [], 0
+    if single_host and single_host in excluded_hosts:
+        return [], 0
+
+    bound_sql_parts: List[str] = []
+    bound_params: List[Any] = []
+    if min_id is not None:
+        bound_sql_parts.append("base.id >= ?")
+        bound_params.append(min_id)
+    if max_id is not None:
+        bound_sql_parts.append("base.id <= ?")
+        bound_params.append(max_id)
+    bound_clause = (" AND " + " AND ".join(bound_sql_parts)) if bound_sql_parts else ""
+
+    # Probe active equality indexes (up to 1,001 index entries, 0 heap reads) to pick the narrowest driver
+    candidates: Dict[str, int] = {}
+    probe_limit = 1001
+    if single_host:
+        c = conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM logs AS base INDEXED BY idx_logs_host WHERE base.host = ?{bound_clause} LIMIT {probe_limit})",
+            [single_host, *bound_params],
+        ).fetchone()[0]
+        if c == 0:
+            return [], 0
+        candidates['host'] = int(c)
+    if single_app:
+        c = conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM logs AS base INDEXED BY idx_logs_app WHERE base.app = ?{bound_clause} LIMIT {probe_limit})",
+            [single_app, *bound_params],
+        ).fetchone()[0]
+        if c == 0:
+            return [], 0
+        candidates['app'] = int(c)
+    if effective_levels is not None:
+        lvl_sum = 0
+        for lv in effective_levels:
+            rem = probe_limit - lvl_sum
+            if rem <= 0:
+                break
+            c = conn.execute(
+                f"SELECT COUNT(*) FROM (SELECT 1 FROM logs AS base INDEXED BY idx_logs_level WHERE base.level = ?{bound_clause} LIMIT {rem})",
+                [lv, *bound_params],
+            ).fetchone()[0]
+            lvl_sum += int(c)
+        if lvl_sum == 0:
+            return [], 0
+        candidates['level'] = lvl_sum
+
+    driver = min(candidates, key=candidates.get) if candidates else 'pk'
+
+    def _extra_covering_filters(skip_driver: str) -> Tuple[str, List[Any]]:
+        clauses: List[str] = []
+        p: List[Any] = []
+        if skip_driver != 'host':
+            if single_host:
+                clauses.append("EXISTS (SELECT 1 FROM logs AS fh INDEXED BY idx_logs_host WHERE fh.host = ? AND fh.id = base.id)")
+                p.append(single_host)
+            elif excluded_hosts:
+                ph = ",".join("?" for _ in excluded_hosts)
+                clauses.append(f"NOT EXISTS (SELECT 1 FROM logs AS xh INDEXED BY idx_logs_host WHERE xh.host IN ({ph}) AND xh.id = base.id)")
+                p.extend(excluded_hosts)
+        if skip_driver != 'app' and single_app:
+            clauses.append("EXISTS (SELECT 1 FROM logs AS fa INDEXED BY idx_logs_app WHERE fa.app = ? AND fa.id = base.id)")
+            p.append(single_app)
+        if skip_driver != 'level' and effective_levels is not None:
+            ph = ",".join("?" for _ in effective_levels)
+            clauses.append(f"EXISTS (SELECT 1 FROM logs AS fl INDEXED BY idx_logs_level WHERE fl.level IN ({ph}) AND fl.id = base.id)")
+            p.extend(effective_levels)
+        return ((" AND " + " AND ".join(clauses)) if clauses else ""), p
+
+    extra_sql, extra_params = _extra_covering_filters(driver)
+    # Over-fetch by a small margin so exact receipt-time checks (if out-of-order rows exist) and quick exact counts succeed in 1 pass
+    slack = 32 if time_conds else 1
+    fetch_limit = offset + per_page + slack
+
+    if driver == 'host':
+        id_sql = f"SELECT base.id FROM logs AS base INDEXED BY idx_logs_host WHERE base.host = ?{bound_clause}{extra_sql} ORDER BY base.id {direction} LIMIT ?"
+        phase1_ids = [r[0] for r in conn.execute(id_sql, [single_host, *bound_params, *extra_params, fetch_limit]).fetchall()]
+    elif driver == 'app':
+        id_sql = f"SELECT base.id FROM logs AS base INDEXED BY idx_logs_app WHERE base.app = ?{bound_clause}{extra_sql} ORDER BY base.id {direction} LIMIT ?"
+        phase1_ids = [r[0] for r in conn.execute(id_sql, [single_app, *bound_params, *extra_params, fetch_limit]).fetchall()]
+    elif driver == 'level':
+        assert effective_levels is not None
+        if len(effective_levels) == 1:
+            id_sql = f"SELECT base.id FROM logs AS base INDEXED BY idx_logs_level WHERE base.level = ?{bound_clause}{extra_sql} ORDER BY base.id {direction} LIMIT ?"
+            phase1_ids = [r[0] for r in conn.execute(id_sql, [effective_levels[0], *bound_params, *extra_params, fetch_limit]).fetchall()]
+        else:
+            merged_ids: List[int] = []
+            id_sql = f"SELECT base.id FROM logs AS base INDEXED BY idx_logs_level WHERE base.level = ?{bound_clause}{extra_sql} ORDER BY base.id {direction} LIMIT ?"
+            for lv in effective_levels:
+                merged_ids.extend(r[0] for r in conn.execute(id_sql, [lv, *bound_params, *extra_params, fetch_limit]).fetchall())
+            merged_ids.sort(reverse=(direction == 'DESC'))
+            phase1_ids = merged_ids[:fetch_limit]
+    else:
+        # Only exclude_hosts (+ optional id bounds)
+        where_pk = "1=1" + bound_clause + extra_sql
+        id_sql = f"SELECT base.id FROM logs AS base WHERE {where_pk} ORDER BY base.id {direction} LIMIT ?"
+        phase1_ids = [r[0] for r in conn.execute(id_sql, [*bound_params, *extra_params, fetch_limit]).fetchall()]
+
+    exhausted_all_matches = len(phase1_ids) < fetch_limit
+    if not phase1_ids:
+        return [], 0
+
+    # Phase 2: Fetch full payload ONLY for the candidate IDs (at most offset + per_page + slack rows)
+    candidate_slice = phase1_ids if time_conds else phase1_ids[offset:offset + per_page]
+    if not candidate_slice:
+        rows = []
+    else:
+        id_ph = ",".join("?" for _ in candidate_slice)
+        time_extra = (" AND " + " AND ".join(time_conds)) if time_conds else ""
+        heap_sql = f"""
+            SELECT id, timestamp, host, app, level, facility, message, COALESCE(raw, message) AS raw, metadata
+            FROM logs
+            WHERE id IN ({id_ph}){time_extra}
+            ORDER BY id {direction}
+        """
+        fetched_rows = conn.execute(heap_sql, [*candidate_slice, *time_params]).fetchall()
+        if time_conds and not exhausted_all_matches and len(fetched_rows) < offset + per_page:
+            # Extremely rare out-of-order received_at edge case: fall back to standard full query
+            return None
+        rows = fetched_rows[offset:offset + per_page] if time_conds else fetched_rows
+
+    if exhausted_all_matches:
+        if time_conds:
+            exact_total = len(fetched_rows) if candidate_slice else 0
+        else:
+            exact_total = len(phase1_ids)
+        return rows, exact_total
+
+    # Phase 3: 100% covering-index bounded total count (0 heap reads, cached 30s)
+    has_non_host_filters = bool(effective_levels is not None or single_app or min_id is not None or max_id is not None or time_conds)
+    if not has_non_host_filters and get_setting("migration_log_counters_v1") == "done":
+        if single_host:
+            r = conn.execute("SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host = ?", (single_host,)).fetchone()
+            return rows, int(r[0] or 0) if r else 0
+        if excluded_hosts:
+            ph = ",".join("?" for _ in excluded_hosts)
+            r = conn.execute(f"SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host NOT IN ({ph})", excluded_hosts).fetchone()
+            return rows, int(r[0] or 0) if r else 0
+
+    cache_key = f"cov_cnt:{driver}:{effective_levels}:{single_host}:{single_app}:{tuple(excluded_hosts)}:{min_id}:{max_id}"
+    from metrics_cache import snapshot
+
+    def _covering_count() -> int:
+        steps = 0
+        def _guard():
+            nonlocal steps
+            steps += 1
+            return 1 if steps > 4 else 0
+        conn.set_progress_handler(_guard, 20000)
+        try:
+            cap_plus = count_cap + 1
+            if driver == 'host':
+                q = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs AS base INDEXED BY idx_logs_host WHERE base.host = ?{bound_clause}{extra_sql} LIMIT ?)"
+                return int(conn.execute(q, [single_host, *bound_params, *extra_params, cap_plus]).fetchone()[0])
+            if driver == 'app':
+                q = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs AS base INDEXED BY idx_logs_app WHERE base.app = ?{bound_clause}{extra_sql} LIMIT ?)"
+                return int(conn.execute(q, [single_app, *bound_params, *extra_params, cap_plus]).fetchone()[0])
+            if driver == 'level':
+                assert effective_levels is not None
+                running = 0
+                q = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs AS base INDEXED BY idx_logs_level WHERE base.level = ?{bound_clause}{extra_sql} LIMIT ?)"
+                for lv in effective_levels:
+                    rem = cap_plus - running
+                    if rem <= 0:
+                        break
+                    running += int(conn.execute(q, [lv, *bound_params, *extra_params, rem]).fetchone()[0])
+                return running
+            q = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs AS base WHERE 1=1{bound_clause}{extra_sql} LIMIT ?)"
+            return int(conn.execute(q, [*bound_params, *extra_params, cap_plus]).fetchone()[0])
+        except sqlite3.OperationalError:
+            return count_cap + 1
+        finally:
+            conn.set_progress_handler(None, 0)
+
+    return rows, snapshot(cache_key, 30, _covering_count)
+
+
 def get_logs(
     page: int = 1,
     per_page: int = 50,
@@ -981,6 +1223,58 @@ def get_logs(
     if window_empty:
         return [], 0
 
+    direction = sort_order.upper()
+    offset = max(0, (page - 1) * per_page)
+    count_cap = 10000
+    has_search = bool(search and search.strip())
+    single_host = host.strip() if (host and host.strip() and host.upper() != "ALL") else None
+    single_app = app.strip() if (app and app.strip() and app.upper() != "ALL") else None
+    excluded_clean = list(dict.fromkeys(item.strip() for item in (exclude_hosts or []) if item and item.strip()))
+    excluded_lvl_set = _expand_excluded_levels(exclude_levels)
+    target_levels = _expand_level_filter(level, warning_only)
+
+    effective_levels: Optional[List[str]]
+    if target_levels is not None:
+        effective_levels = [lv for lv in target_levels if lv not in excluded_lvl_set]
+    elif excluded_lvl_set:
+        effective_levels = [lv for lv in get_distinct_levels(conn) if lv not in excluded_lvl_set]
+    else:
+        effective_levels = None
+
+    has_any_structured = bool(
+        effective_levels is not None or single_host or single_app or excluded_clean or min_id is not None or max_id is not None
+    )
+
+    # Fast 100% covering-index path for all structured filter combinations in receipt order
+    if sort_by == 'received' and not has_search and has_any_structured and offset + per_page <= 10000:
+        time_conds, time_params = _build_log_filter_conditions(hours=hours, since=since, until=until)
+        fast_res = _covering_log_query(
+            conn,
+            effective_levels=effective_levels,
+            single_host=single_host,
+            single_app=single_app,
+            excluded_hosts=excluded_clean,
+            min_id=min_id,
+            max_id=max_id,
+            time_conds=time_conds,
+            time_params=time_params,
+            direction=direction,
+            offset=offset,
+            per_page=per_page,
+            count_cap=count_cap,
+        )
+        if fast_res is not None:
+            fast_rows, fast_total = fast_res
+            logs = [dict(row) for row in fast_rows]
+            aliases = get_host_aliases()
+            for log in logs:
+                log["display_host"] = aliases.get(log["host"], log["host"])
+                try:
+                    log['metadata'] = json.loads(log['metadata'])
+                except (ValueError, TypeError):
+                    log['metadata'] = {}
+            return logs, fast_total
+
     conditions, params = _build_log_filter_conditions(
         level=level,
         host=host,
@@ -1002,54 +1296,28 @@ def get_logs(
 
     where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     order_expression = sort_columns[sort_by]
-    direction = sort_order.upper()
-    offset = max(0, (page - 1) * per_page)
 
-    # Fast zero-temp-B-tree path for multi-level filters sorted by id (e.g. WARN, ERROR_CRITICAL, CRITICAL_ALL)
-    target_levels = _expand_level_filter(level, warning_only)
-    has_single_host = bool(host and host.strip() and host.upper() != "ALL")
-    has_single_app = bool(app and app.strip() and app.upper() != "ALL")
-    if (
-        sort_by == 'received'
-        and target_levels
-        and len(target_levels) > 1
-        and not has_single_host
-        and not has_single_app
-        and offset + per_page <= 1000
-    ):
-        base_conds, base_params = _build_log_filter_conditions(
-            level=None,
-            host=host,
-            app=app,
-            search=search,
-            hours=hours,
-            since=since,
-            until=until,
-            exclude_hosts=exclude_hosts,
-            warning_only=False,
-            exclude_levels=exclude_levels,
-        )
-        if min_id is not None:
-            base_conds.insert(0, "id >= ?")
-            base_params.insert(0, min_id)
-        if max_id is not None:
-            base_conds.insert(1 if min_id is not None else 0, "id <= ?")
-            base_params.insert(1 if min_id is not None else 0, max_id)
-        merged_rows = []
-        fetch_n = offset + per_page
-        for single_lvl in target_levels:
-            lvl_where = "WHERE " + " AND ".join([*base_conds, "level = ?"])
-            lvl_sql = f"""
+    # Progressive hot-tail windowing for fulltext search across "Gesamter Zeitraum" on large databases:
+    # avoids scanning 15 GB of cold history when the newest 250k rows already contain >= offset + per_page matches.
+    rows = None
+    if has_search and sort_by == 'received' and direction == 'DESC' and min_id is None and offset + per_page <= 500:
+        max_row = conn.execute("SELECT MAX(id) FROM logs").fetchone()
+        table_max_id = int(max_row[0]) if max_row and max_row[0] is not None else 0
+        if table_max_id > 300_000:
+            hot_floor = table_max_id - 250_000
+            hot_where = f"WHERE id >= ? AND " + " AND ".join(conditions) if conditions else "WHERE id >= ?"
+            hot_sql = f"""
                 SELECT id, timestamp, host, app, level, facility, message, COALESCE(raw, message) AS raw, metadata
                 FROM logs
-                {lvl_where}
-                ORDER BY id {direction}
+                {hot_where}
+                ORDER BY id DESC
                 LIMIT ?
             """
-            merged_rows.extend(conn.execute(lvl_sql, [*base_params, single_lvl, fetch_n]).fetchall())
-        merged_rows.sort(key=lambda r: r['id'], reverse=(direction == 'DESC'))
-        rows = merged_rows[offset:offset + per_page]
-    else:
+            hot_rows = conn.execute(hot_sql, [hot_floor, *params, offset + per_page]).fetchall()
+            if len(hot_rows) >= offset + per_page:
+                rows = hot_rows[offset:offset + per_page]
+
+    if rows is None:
         data_sql = f"""
             SELECT id, timestamp, host, app, level, facility, message, COALESCE(raw, message) AS raw, metadata
             FROM logs
@@ -1070,15 +1338,13 @@ def get_logs(
         except (ValueError, TypeError):
             log['metadata'] = {}
 
-    # 2. Fast bounded total count determination (never scans 10 GB of cold heap pages)
-    count_cap = 10000
-    excluded_clean = list(dict.fromkeys(item.strip() for item in (exclude_hosts or []) if item.strip()))
+    # 2. Fast bounded total count determination (never builds a multi-million-row TEMP B-TREE)
     has_other_filters = bool(
         warning_only
         or (level and level.strip() and level.upper() != "ALL")
-        or (app and app.strip() and app.upper() != "ALL")
-        or (search and search.strip())
-        or (exclude_levels and any(item and item.strip() for item in exclude_levels))
+        or single_app
+        or has_search
+        or excluded_lvl_set
         or min_id is not None
         or max_id is not None
     )
@@ -1087,11 +1353,10 @@ def get_logs(
     elif page == 1 and len(logs) < per_page:
         total_count = len(logs)
     elif not has_other_filters and get_setting("migration_log_counters_v1") == "done":
-        # O(1) exact count from 80-row log_counters table when only host / exclude_hosts are set
-        if has_single_host and host.strip() not in excluded_clean:
-            row = conn.execute("SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host = ?", (host.strip(),)).fetchone()
+        if single_host and single_host not in excluded_clean:
+            row = conn.execute("SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host = ?", (single_host,)).fetchone()
             total_count = int(row[0] or 0) if row else 0
-        elif has_single_host:
+        elif single_host:
             total_count = 0
         elif excluded_clean:
             ph = ",".join("?" for _ in excluded_clean)
@@ -1104,12 +1369,13 @@ def get_logs(
         from metrics_cache import snapshot
 
         def _bounded_count() -> int:
-            count_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs {where_clause} ORDER BY id DESC LIMIT {count_cap + 1})"
+            # Never add ORDER BY inside COUNT(*) subquery: with IN (...) it forces a full-table TEMP B-TREE sort!
+            count_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM logs {where_clause} LIMIT {count_cap + 1})"
             steps = 0
             def _guard():
                 nonlocal steps
                 steps += 1
-                return 1 if steps > 25 else 0
+                return 1 if steps > 3 else 0
             conn.set_progress_handler(_guard, 20000)
             try:
                 return conn.execute(count_sql, params).fetchone()[0]
@@ -1159,28 +1425,63 @@ def get_log_histogram(
     if empty_24h or min_24h_id is None:
         return buckets
 
-    has_host = bool(host and host.strip() and host.upper() != "ALL")
-    has_app = bool(app and app.strip() and app.upper() != "ALL")
+    single_host = host.strip() if (host and host.strip() and host.upper() != "ALL") else None
+    single_app = app.strip() if (app and app.strip() and app.upper() != "ALL") else None
     has_search = bool(search and search.strip())
-    has_ex_hosts = bool(exclude_hosts and any(h and h.strip() for h in exclude_hosts))
+    ex_hosts_clean = list(dict.fromkeys(h.strip() for h in (exclude_hosts or []) if h and h.strip()))
 
-    # Ultra-fast zero-heap covering-index path when no host/app/text filter requires heap inspection
-    if not has_host and not has_app and not has_search and not has_ex_hosts:
+    from metrics_cache import snapshot as _hist_snapshot
+    hist_cache_key = (
+        f"hist:{start_dt.isoformat()}:{min_24h_id}:{max_24h_id}:"
+        f"{(level or 'ALL').strip().upper()}:{single_host}:{single_app}:"
+        f"{(search or '').strip()}:{tuple(ex_hosts_clean)}:{tuple(sorted(_expand_excluded_levels(exclude_levels)))}"
+    )
+
+    def _compute_histogram() -> List[Dict[str, Any]]:
+        return _compute_histogram_uncached(
+            conn=conn,
+            start_dt=start_dt,
+            buckets=buckets,
+            bucket_map=bucket_map,
+            min_24h_id=min_24h_id,
+            max_24h_id=max_24h_id,
+            level=level,
+            single_host=single_host,
+            single_app=single_app,
+            has_search=has_search,
+            search=search,
+            ex_hosts_clean=ex_hosts_clean,
+            exclude_hosts=exclude_hosts,
+            exclude_levels=exclude_levels,
+        )
+
+    return _hist_snapshot(hist_cache_key, 20, _compute_histogram)
+
+
+def _compute_histogram_uncached(
+    *,
+    conn: sqlite3.Connection,
+    start_dt: Any,
+    buckets: List[Dict[str, Any]],
+    bucket_map: Dict[int, Dict[str, Any]],
+    min_24h_id: int,
+    max_24h_id: Optional[int],
+    level: Optional[str],
+    single_host: Optional[str],
+    single_app: Optional[str],
+    has_search: bool,
+    search: Optional[str],
+    ex_hosts_clean: List[str],
+    exclude_hosts: Optional[List[str]],
+    exclude_levels: Optional[List[str]],
+) -> List[Dict[str, Any]]:
+    from datetime import timedelta
+    # Ultra-fast zero-heap covering-index path for ALL structured combinations (including host, app, exclude_hosts, exclude_levels!)
+    if not has_search:
+        if single_host and single_host in ex_hosts_clean:
+            return buckets
         allowed_levels = _expand_level_filter(level, False)
-        excluded_set = set()
-        if exclude_levels:
-            for el in exclude_levels:
-                if not el or not el.strip():
-                    continue
-                eu = el.strip().upper()
-                if eu in ('WARN', 'WARNING'):
-                    excluded_set.update(['WARN', 'WARNING'])
-                elif eu in ('CRITICAL', 'CRITICAL_ALL'):
-                    excluded_set.update(['CRITICAL', 'ALERT', 'EMERGENCY'])
-                elif eu == 'ERROR_CRITICAL':
-                    excluded_set.update(['ERROR', 'CRITICAL', 'ALERT', 'EMERGENCY'])
-                else:
-                    excluded_set.add(eu)
+        excluded_set = _expand_excluded_levels(exclude_levels)
 
         # Resolve hourly rowid boundaries via 25 instant seeks on covering index idx_logs_receipt_time
         bounds: List[Optional[int]] = []
@@ -1190,7 +1491,6 @@ def get_log_histogram(
             bounds.append(int(r[0]) if r and r[0] is not None else None)
 
         max_plus_one = int(max_24h_id) + 1
-        # Monotonize bounds right-to-left so empty hours collapse cleanly to [next_bound, next_bound)
         nxt = max_plus_one
         resolved_bounds = [max_plus_one] * 25
         for idx in range(24, -1, -1):
@@ -1204,19 +1504,61 @@ def get_log_histogram(
             "warn": ["WARN", "WARNING"],
             "info": ["INFO", "NOTICE", "DEBUG"],
         }
+
+        def _count_host_level_range(target_h: str, lv: str, lo_id: int, hi_id: int, app_filter: Optional[str] = None) -> int:
+            if app_filter:
+                q = """
+                    SELECT COUNT(*) FROM logs AS h INDEXED BY idx_logs_host
+                    WHERE h.host = ? AND h.id >= ? AND h.id < ?
+                      AND EXISTS (SELECT 1 FROM logs AS l INDEXED BY idx_logs_level WHERE l.level = ? AND l.id = h.id)
+                      AND EXISTS (SELECT 1 FROM logs AS a INDEXED BY idx_logs_app WHERE a.app = ? AND a.id = h.id)
+                """
+                return int(conn.execute(q, (target_h, lo_id, hi_id, lv, app_filter)).fetchone()[0])
+            q = """
+                SELECT COUNT(*) FROM logs AS h INDEXED BY idx_logs_host
+                WHERE h.host = ? AND h.id >= ? AND h.id < ?
+                  AND EXISTS (SELECT 1 FROM logs AS l INDEXED BY idx_logs_level WHERE l.level = ? AND l.id = h.id)
+            """
+            return int(conn.execute(q, (target_h, lo_id, hi_id, lv)).fetchone()[0])
+
+        # Only consider excluded hosts that actually logged at least once in the last 24h (0.02 ms covering check per host)
+        active_ex_hosts: List[str] = []
+        if not single_host and ex_hosts_clean:
+            lo_all, hi_all = resolved_bounds[0], resolved_bounds[24]
+            if lo_all < hi_all:
+                for eh in ex_hosts_clean:
+                    hit = conn.execute(
+                        "SELECT 1 FROM logs INDEXED BY idx_logs_host WHERE host = ? AND id >= ? AND id < ? LIMIT 1",
+                        (eh, lo_all, hi_all),
+                    ).fetchone()
+                    if hit is not None:
+                        active_ex_hosts.append(eh)
+
+        count_heartbeats = "INFO" not in excluded_set and (allowed_levels is None or "INFO" in allowed_levels)
         for idx in range(24):
             lo, hi = resolved_bounds[idx], resolved_bounds[idx + 1]
             if lo >= hi:
                 continue
             target = bucket_map[idx]
-            # Subtract resource-monitor heartbeats (which are stored at INFO) using covering index idx_logs_app
+
+            # 100% covering-index heartbeat count (app='resource-monitor' at level='INFO' in logs are exclusively HEARTBEATs)
             hb_approx = 0
-            if "INFO" not in excluded_set and (allowed_levels is None or "INFO" in allowed_levels):
-                hb_row = conn.execute(
-                    "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_app WHERE app = 'resource-monitor' AND id >= ? AND id < ? AND message = 'HEARTBEAT'",
-                    (lo, hi),
-                ).fetchone()
-                hb_approx = int(hb_row[0] or 0) if hb_row else 0
+            if count_heartbeats and (not single_app or single_app == 'resource-monitor'):
+                if single_host:
+                    hb_approx = _count_host_level_range(single_host, 'INFO', lo, hi, 'resource-monitor')
+                else:
+                    hb_approx = int(conn.execute(
+                        """
+                        SELECT COUNT(*) FROM logs AS a INDEXED BY idx_logs_app
+                        WHERE a.app = 'resource-monitor' AND a.id >= ? AND a.id < ?
+                          AND EXISTS (SELECT 1 FROM logs AS l INDEXED BY idx_logs_level WHERE l.level = 'INFO' AND l.id = a.id)
+                        """,
+                        (lo, hi),
+                    ).fetchone()[0])
+                    for eh in active_ex_hosts:
+                        hb_approx -= _count_host_level_range(eh, 'INFO', lo, hi, 'resource-monitor')
+                    hb_approx = max(0, hb_approx)
+
             for grp_key, lvls in level_groups.items():
                 grp_sum = 0
                 for lv in lvls:
@@ -1224,11 +1566,38 @@ def get_log_histogram(
                         continue
                     if allowed_levels is not None and lv not in allowed_levels:
                         continue
-                    c_row = conn.execute(
-                        "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_level WHERE level = ? AND id >= ? AND id < ?",
-                        (lv, lo, hi),
-                    ).fetchone()
-                    grp_sum += int(c_row[0] or 0) if c_row else 0
+                    if single_host:
+                        c_val = _count_host_level_range(single_host, lv, lo, hi, single_app)
+                    elif single_app:
+                        if active_ex_hosts:
+                            ph = ",".join("?" for _ in active_ex_hosts)
+                            c_val = int(conn.execute(
+                                f"""
+                                SELECT COUNT(*) FROM logs AS a INDEXED BY idx_logs_app
+                                WHERE a.app = ? AND a.id >= ? AND a.id < ?
+                                  AND EXISTS (SELECT 1 FROM logs AS l INDEXED BY idx_logs_level WHERE l.level = ? AND l.id = a.id)
+                                  AND NOT EXISTS (SELECT 1 FROM logs AS xh INDEXED BY idx_logs_host WHERE xh.host IN ({ph}) AND xh.id = a.id)
+                                """,
+                                [single_app, lo, hi, lv, *active_ex_hosts],
+                            ).fetchone()[0])
+                        else:
+                            c_val = int(conn.execute(
+                                """
+                                SELECT COUNT(*) FROM logs AS a INDEXED BY idx_logs_app
+                                WHERE a.app = ? AND a.id >= ? AND a.id < ?
+                                  AND EXISTS (SELECT 1 FROM logs AS l INDEXED BY idx_logs_level WHERE l.level = ? AND l.id = a.id)
+                                """,
+                                (single_app, lo, hi, lv),
+                            ).fetchone()[0])
+                    else:
+                        c_val = int(conn.execute(
+                            "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_level WHERE level = ? AND id >= ? AND id < ?",
+                            (lv, lo, hi),
+                        ).fetchone()[0])
+                        for eh in active_ex_hosts:
+                            c_val -= _count_host_level_range(eh, lv, lo, hi)
+                        c_val = max(0, c_val)
+                    grp_sum += c_val
                 if grp_key == "info":
                     grp_sum = max(0, grp_sum - hb_approx)
                 target[grp_key] = grp_sum
