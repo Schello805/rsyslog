@@ -2798,14 +2798,13 @@
         async function fetchStats({ force = false, wake = false, replaceInFlight = false } = {}) {
             if (document.hidden || !['overview', 'devices'].includes(activeWorkflow())) return;
             const now = Date.now();
-            const timeoutMs = lastDashboardData ? 25000 : 12000;
+            const timeoutMs = 30000;
             const staleActive = dashboardRequestController && (now - dashboardRequestStartedAt > timeoutMs);
             const preSleepActive = wake && dashboardRequestController && (
-                (lastSleepOrHideAt > 0 && dashboardRequestStartedAt <= lastSleepOrHideAt)
-                || (now - dashboardRequestStartedAt > 8000)
+                lastSleepOrHideAt > 0 && dashboardRequestStartedAt <= lastSleepOrHideAt
             );
             if (dashboardRequestController) {
-                // Never abort a young, actively running post-wake request unless an explicit mutation requires fresh state.
+                // Never abort an actively running post-wake request unless an explicit mutation requires fresh state.
                 if (!replaceInFlight && !staleActive && !preSleepActive) return;
                 dashboardRequestController.abort();
                 dashboardRequestController = null;
@@ -3509,7 +3508,7 @@
                 lastInteractionCheckAt = now;
                 const key = activeWorkflow();
                 if ((key === 'overview' || key === 'devices') && (!lastDashboardData || now - lastDashboardSuccessAt > 20000)) {
-                    const stuckInFlight = dashboardRequestController && (now - dashboardRequestStartedAt > 10000);
+                    const stuckInFlight = dashboardRequestController && (now - dashboardRequestStartedAt > 28000);
                     if (!dashboardRequestController || stuckInFlight) {
                         fetchStats({ force: true, wake: true, replaceInFlight: stuckInFlight });
                     }

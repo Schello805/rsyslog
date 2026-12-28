@@ -175,7 +175,8 @@ def latest(conn) -> Dict[str, Dict[str, Any]]:
     if not result:
         return result
 
-    init_history_table(conn)
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resource_history'").fetchone():
+        return result
     now_hour = int(now // 3600)
     cutoff_7d = now_hour - 168
     cutoff_24h = now_hour - 24

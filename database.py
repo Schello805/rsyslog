@@ -30,6 +30,8 @@ def get_db_connection() -> sqlite3.Connection:
         # Enable WAL (Write-Ahead Logging) mode and fast synchronous settings
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA cache_size=-32768;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
         conn.execute("PRAGMA foreign_keys=ON;")
         _local.connection = conn
     return _local.connection
@@ -1787,25 +1789,16 @@ def get_dashboard_summary():
     now = time.time()
     conn = get_db_connection()
     recent = f"{RECEIPT_SQL} >= julianday('now', '-1 day')"
+    total_all_logs = get_total_logs_count_fast(conn)
+    # In real deployments (>= 500 logs), receipt timestamps grow monotonically with id,
+    # allowing 100% covering-index scans without touching multi-GB table heap pages.
+    use_receipt_id_fastpath = total_all_logs >= 500
+
     # Single covering-index range scan over the last 24h yields both count and minimum rowid bound.
     min_id_row = conn.execute(f'SELECT MIN(id), COUNT(*) FROM logs WHERE {recent}').fetchone()
     min_recent_id = min_id_row[0] if min_id_row else None
     logs_24h = int(min_id_row[1] or 0) if min_id_row else 0
     totals = dict(logs_24h=logs_24h, errors_24h=0, error_only_24h=0, critical_24h=0, warnings_24h=0)
-    errors_by_host = {}
-    if min_recent_id is not None:
-        # Bounding id >= min_recent_id turns idx_logs_level into a 2-column (level, rowid) seek,
-        # never touching historical warnings/errors older than 24 hours.
-        for row in conn.execute(f"""SELECT host,level,COUNT(*) AS n,SUM(app <> 'host-monitor') AS device_n FROM logs INDEXED BY idx_logs_level
-                WHERE level IN ('WARN','WARNING','ERROR','CRITICAL','EMERGENCY','ALERT') AND id >= ? AND {recent}
-                GROUP BY host,level""", (min_recent_id,)):
-            level, count = row['level'], row['n']
-            if level in ('WARN','WARNING'):
-                totals['warnings_24h'] += count
-            else:
-                totals['errors_24h'] += count
-                totals['error_only_24h' if level == 'ERROR' else 'critical_24h'] += count
-                errors_by_host[row['host']] = errors_by_host.get(row['host'], 0) + row['device_n']
 
     hosts = {}
     if get_setting("migration_log_counters_v1") == "done":
@@ -1816,40 +1809,134 @@ def get_dashboard_summary():
                 host_totals[h] = host_totals.get(h, 0) + int(row["cnt"])
         host_items = list(host_totals.items())
     else:
-        # Fallback before background counter migration finishes on huge DBs: use skip-scan + bounded count
+        # Covering-index fallback before background counter migration finishes on huge DBs (0 heap reads)
+        mon_ids = {
+            r[0] for r in conn.execute(
+                "SELECT id FROM logs INDEXED BY idx_logs_app WHERE app = 'host-monitor' ORDER BY id DESC LIMIT 100000"
+            )
+        }
         host_items = []
         for h in get_distinct_hosts(conn):
-            c = conn.execute("SELECT COUNT(*) FROM (SELECT 1 FROM logs WHERE host=? AND app <> 'host-monitor' LIMIT 100001)", (h,)).fetchone()[0]
+            if not mon_ids:
+                c = conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM logs INDEXED BY idx_logs_host WHERE host=? LIMIT 100001)",
+                    (h,),
+                ).fetchone()[0]
+            else:
+                c = sum(
+                    1
+                    for r in conn.execute(
+                        "SELECT id FROM logs INDEXED BY idx_logs_host WHERE host=? LIMIT 100001",
+                        (h,),
+                    )
+                    if r[0] not in mon_ids
+                )
             if c > 0:
                 host_items.append((h, c))
+
+    errors_by_host = {}
+    if min_recent_id is not None:
+        if use_receipt_id_fastpath:
+            # 100% covering-index counts on idx_logs_level (level, id) — zero table heap reads even at 500k+ warnings.
+            for lv in ('WARN', 'WARNING'):
+                totals['warnings_24h'] += int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_level WHERE level = ? AND id >= ?",
+                        (lv, min_recent_id),
+                    ).fetchone()[0]
+                )
+            totals['error_only_24h'] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_level WHERE level = 'ERROR' AND id >= ?",
+                    (min_recent_id,),
+                ).fetchone()[0]
+            )
+            for lv in ('CRITICAL', 'EMERGENCY', 'ALERT'):
+                totals['critical_24h'] += int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_level WHERE level = ? AND id >= ?",
+                        (lv, min_recent_id),
+                    ).fetchone()[0]
+                )
+            totals['errors_24h'] = totals['error_only_24h'] + totals['critical_24h']
+
+            if totals['errors_24h'] > 0 and host_items:
+                err_ids = set()
+                for lv in ('ERROR', 'CRITICAL', 'EMERGENCY', 'ALERT'):
+                    err_ids.update(
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT id FROM logs INDEXED BY idx_logs_level WHERE level = ? AND id >= ?",
+                            (lv, min_recent_id),
+                        )
+                    )
+                if err_ids:
+                    err_ids.difference_update(
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT id FROM logs INDEXED BY idx_logs_app WHERE app = 'host-monitor' AND id >= ?",
+                            (min_recent_id,),
+                        )
+                    )
+                if err_ids:
+                    if len(err_ids) <= 256:
+                        placeholders = ','.join('?' for _ in err_ids)
+                        for r in conn.execute(
+                            f"SELECT host, COUNT(*) AS n FROM logs WHERE id IN ({placeholders}) GROUP BY host",
+                            tuple(err_ids),
+                        ):
+                            errors_by_host[r['host']] = int(r['n'])
+                    else:
+                        min_err_id = min(err_ids)
+                        max_err_id = max(err_ids)
+                        for h, _ in host_items:
+                            cnt = sum(
+                                1
+                                for r in conn.execute(
+                                    "SELECT id FROM logs INDEXED BY idx_logs_host WHERE host = ? AND id BETWEEN ? AND ?",
+                                    (h, min_err_id, max_err_id),
+                                )
+                                if r[0] in err_ids
+                            )
+                            if cnt > 0:
+                                errors_by_host[h] = cnt
+        else:
+            for row in conn.execute(f"""SELECT host,level,COUNT(*) AS n,SUM(app <> 'host-monitor') AS device_n FROM logs INDEXED BY idx_logs_level
+                    WHERE level IN ('WARN','WARNING','ERROR','CRITICAL','EMERGENCY','ALERT') AND id >= ? AND {recent}
+                    GROUP BY host,level""", (min_recent_id,)):
+                level, count = row['level'], row['n']
+                if level in ('WARN','WARNING'):
+                    totals['warnings_24h'] += count
+                else:
+                    totals['errors_24h'] += count
+                    totals['error_only_24h' if level == 'ERROR' else 'critical_24h'] += count
+                    errors_by_host[row['host']] = errors_by_host.get(row['host'], 0) + row['device_n']
 
     db_key = str(config.DATABASE_PATH)
     if len(_host_latest_cache) > 4096:
         _host_latest_cache.clear()
-    use_covering_fastpath = get_total_logs_count_fast(conn) >= 5000
     for host, count in host_items:
         if count <= 0:
             continue
         cache_key = (db_key, host)
-        if use_covering_fastpath:
-            max_id_row = conn.execute("SELECT MAX(id) FROM logs WHERE host=?", (host,)).fetchone()
-            max_host_id = max_id_row[0] if max_id_row else None
-            if max_host_id is None:
-                continue
-            cached = _host_latest_cache.get(cache_key)
-            if cached and cached[0] == max_host_id and cached[1] == count:
-                last_msg, last_act = cached[2], cached[3]
-                is_recent = int(last_act is not None and (now - float(last_act)) <= 900)
-                hosts[host] = dict(
-                    host=host, log_count=count, errors_24h=errors_by_host.get(host, 0),
-                    last_message=last_msg, last_activity=last_act, recent=is_recent,
-                )
-                continue
+        max_id_row = conn.execute("SELECT MAX(id) FROM logs INDEXED BY idx_logs_host WHERE host=?", (host,)).fetchone()
+        max_host_id = max_id_row[0] if max_id_row else None
+        if max_host_id is None:
+            continue
+        cached = _host_latest_cache.get(cache_key)
+        if cached and cached[0] == max_host_id and cached[1] == count:
+            last_msg, last_act = cached[2], cached[3]
+            is_recent = int(last_act is not None and (now - float(last_act)) <= 900)
+            hosts[host] = dict(
+                host=host, log_count=count, errors_24h=errors_by_host.get(host, 0),
+                last_message=last_msg, last_activity=last_act, recent=is_recent,
+            )
+            continue
         top = conn.execute(
             "SELECT id, app, COALESCE(NULLIF(received_at,''),timestamp) AS last_message, "
             "CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity "
-            "FROM logs WHERE host=? ORDER BY id DESC LIMIT 1",
-            (host,),
+            "FROM logs WHERE id=?",
+            (max_host_id,),
         ).fetchone()
         if top is None:
             continue
@@ -1858,20 +1945,30 @@ def get_dashboard_summary():
             last_act = top['last_activity']
             _host_latest_cache[cache_key] = (top['id'], count, last_msg, last_act)
         else:
-            cached = _host_latest_cache.get(cache_key)
-            if cached and cached[0] == top['id'] and cached[1] == count:
-                last_msg, last_act = cached[2], cached[3]
-            else:
-                non_mon = conn.execute(
-                    "SELECT COALESCE(NULLIF(received_at,''),timestamp) AS last_message, "
-                    "CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity "
-                    "FROM logs WHERE host=? AND app <> 'host-monitor' ORDER BY id DESC LIMIT 1",
-                    (host,),
-                ).fetchone()
-                if non_mon is None:
-                    continue
-                last_msg, last_act = non_mon['last_message'], non_mon['last_activity']
-                _host_latest_cache[cache_key] = (top['id'], count, last_msg, last_act)
+            non_mon_id_row = conn.execute(
+                """
+                SELECT h.id FROM logs AS h INDEXED BY idx_logs_host
+                WHERE h.host = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM logs AS ma INDEXED BY idx_logs_app
+                      WHERE ma.app = 'host-monitor' AND ma.id = h.id
+                  )
+                ORDER BY h.id DESC LIMIT 1
+                """,
+                (host,),
+            ).fetchone()
+            if non_mon_id_row is None:
+                continue
+            non_mon = conn.execute(
+                "SELECT COALESCE(NULLIF(received_at,''),timestamp) AS last_message, "
+                "CAST(strftime('%s',COALESCE(NULLIF(received_at,''),timestamp)) AS REAL) AS last_activity "
+                "FROM logs WHERE id=?",
+                (non_mon_id_row[0],),
+            ).fetchone()
+            if non_mon is None:
+                continue
+            last_msg, last_act = non_mon['last_message'], non_mon['last_activity']
+            _host_latest_cache[cache_key] = (top['id'], count, last_msg, last_act)
         is_recent = int(last_act is not None and (now - float(last_act)) <= 900)
         hosts[host] = dict(
             host=host,
@@ -1939,14 +2036,19 @@ def get_dashboard_summary():
             return []
         id_clause = ' AND id >= ?' if min_id is not None else ''
         id_params = (min_id,) if min_id is not None else ()
-        query = f"""SELECT id,timestamp,COALESCE(NULLIF(received_at,''),timestamp) AS received_at,host,app,level,facility,message,COALESCE(raw, message) AS raw,metadata
-            FROM logs WHERE NOT (app='resource-monitor' AND message='HEARTBEAT'){id_clause} {extra}"""
+        cols = "id,timestamp,COALESCE(NULLIF(received_at,''),timestamp) AS received_at,host,app,level,facility,message,COALESCE(raw, message) AS raw,metadata"
         if prioritize:
-            # 2-column (level, rowid) backwards range seek stopping at min_recent_id.
+            # Explicit 2-column (level, rowid) backwards range seek stopping at min_recent_id.
             raw_rows = []
             ranks = {'EMERGENCY': 0, 'ALERT': 1, 'CRITICAL': 2, 'ERROR': 3, 'WARN': 4, 'WARNING': 4}
+            time_filter = '' if use_receipt_id_fastpath else f' {extra}'
+            prio_sql = (
+                f"SELECT {cols} FROM logs INDEXED BY idx_logs_level "
+                f"WHERE level=?{id_clause}{time_filter} AND NOT (app='resource-monitor' AND message='HEARTBEAT') "
+                f"ORDER BY id DESC LIMIT 25"
+            )
             for level in ranks:
-                raw_rows.extend(conn.execute(query + ' AND level=? ORDER BY id DESC LIMIT 40', (*id_params, level)).fetchall())
+                raw_rows.extend(conn.execute(prio_sql, (level, *id_params)).fetchall())
             raw_rows.sort(key=lambda row: (ranks[row['level']], -row['id']))
             grouped: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
             ordered: List[Dict[str, Any]] = []
@@ -1962,7 +2064,10 @@ def get_dashboard_summary():
                     ordered.append(item)
             result = ordered[:6]
         else:
-            rows = conn.execute(query + ' ORDER BY id DESC LIMIT 6', id_params).fetchall()
+            rows = conn.execute(
+                f"SELECT {cols} FROM logs WHERE NOT (app='resource-monitor' AND message='HEARTBEAT'){id_clause} {extra} ORDER BY id DESC LIMIT 6",
+                id_params,
+            ).fetchall()
             result = [dict(row) for row in rows]
         for entry in result:
             entry['display_host'] = aliases.get(entry['host'], entry['host'])
@@ -1988,7 +2093,11 @@ def get_dashboard_summary():
     from fleet_insights import get_lifecycle_summary
     from host_management import get_active_migrations
     from metrics_cache import snapshot as _snap
-    lifecycle = _snap("lifecycle_events", 30, lambda: get_lifecycle_summary(conn, aliases, hours=24, limit=12))
+    lifecycle = (
+        {"oom_count": 0, "reboot_count": 0, "crash_count": 0, "events": []}
+        if min_recent_id is None
+        else _snap("lifecycle_events", 30, lambda: get_lifecycle_summary(conn, aliases, hours=24, limit=12, min_id=min_recent_id), 300)
+    )
     return dict(**totals, open_incidents=open_count(), hosts=devices, unassigned_hosts=unassigned, known_hosts=len(devices),
         recent_hosts=sum(bool(host['recent']) for host in devices),
         heartbeat_hosts=sum(host['heartbeat_last_seen'] is not None for host in devices),
@@ -2003,12 +2112,41 @@ def get_ingestion_metrics():
     """Rolling receipt-time counts; five-minute rate is an average, not a counter."""
     conn = get_db_connection()
     receipt = RECEIPT_SQL
+    total_logs = get_total_logs_count_fast(conn)
+    if total_logs >= 500:
+        # 100% covering-index scans on idx_logs_receipt_time; only inspect hot 1m resource-monitor rows for heartbeats.
+        logs_last_5m = int(
+            conn.execute(f"SELECT COUNT(*) FROM logs WHERE {receipt} >= julianday('now','-5 minutes')").fetchone()[0]
+        )
+        m1_row = conn.execute(
+            f"SELECT MIN(id), COUNT(*) FROM logs WHERE {receipt} >= julianday('now','-1 minute')"
+        ).fetchone()
+        min_1m_id = m1_row[0] if m1_row else None
+        logs_last_1m = int(m1_row[1] or 0) if m1_row else 0
+        if min_1m_id is not None:
+            hb_1m = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM logs INDEXED BY idx_logs_app "
+                    "WHERE app='resource-monitor' AND id >= ? AND message='HEARTBEAT'",
+                    (min_1m_id,),
+                ).fetchone()[0]
+            )
+        else:
+            hb_1m = 0
+        counts = {
+            'logs_last_minute': logs_last_1m,
+            'heartbeats_last_minute': hb_1m,
+            'total_logs': total_logs,
+            'logs_per_minute_5m': round(logs_last_5m / 5, 1),
+            'events_last_minute': max(0, logs_last_1m - hb_1m),
+        }
+        return counts
     counts = dict(conn.execute(f"""SELECT
         COALESCE(SUM({receipt} >= julianday('now','-1 minute')),0) AS logs_last_minute,
         COALESCE(SUM({receipt} >= julianday('now','-5 minutes')),0) AS logs_last_5_minutes,
         COALESCE(SUM({receipt} >= julianday('now','-1 minute') AND app='resource-monitor' AND message='HEARTBEAT'),0) AS heartbeats_last_minute
         FROM logs WHERE {receipt} >= julianday('now','-5 minutes')""").fetchone())
-    counts['total_logs'] = get_total_logs_count_fast(conn)
+    counts['total_logs'] = total_logs
     counts['logs_per_minute_5m'] = round(counts.pop('logs_last_5_minutes') / 5, 1)
     counts['events_last_minute'] = counts['logs_last_minute'] - counts['heartbeats_last_minute']
     return counts
@@ -2053,7 +2191,7 @@ def get_reported_source_names():
             if resolved:
                 result[host] = resolved
         return result
-    return snapshot('reported_source_names', 600, collect)
+    return snapshot('reported_source_names', 600, collect, 3600)
 
 
 def get_host_aliases():

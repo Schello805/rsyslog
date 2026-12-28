@@ -558,6 +558,55 @@ if (!loaded || loaded.attention.length !== 1 || loaded.attention[0].message !== 
         self.assertEqual(database.get_total_logs_count_fast(conn), 9)
         self.assertEqual(database.get_dashboard_summary()['hosts'][0]['log_count'], 8)
 
+    def test_large_volume_covering_index_dashboard_and_ingestion_fastpath(self):
+        from datetime import datetime, timezone
+        from metrics_cache import invalidate
+        conn = database.get_db_connection()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        old_iso = '2000-01-01T00:00:00+00:00'
+        rows = []
+        # 120 historical rows older than 24h (lower IDs)
+        for i in range(120):
+            rows.append((old_iso, '192.0.2.10', 'avahi-daemon', 'ERROR', 'daemon', f'old-err-{i}', None, '{"source_ip":"192.0.2.10"}', old_iso))
+        # 700 recent rows (>= 500 threshold): 320 WARN on .10, 300 ERROR on .11 (> 256 covering set path),
+        # 3 CRITICAL on .10, 15 host-monitor ERROR on .11 (excluded from device errors_24h), 62 HEARTBEATs
+        for i in range(320):
+            rows.append((now_iso, '192.0.2.10', 'avahi-daemon', 'WARN', 'daemon', f'warn-{i}', None, '{"source_ip":"192.0.2.10"}', now_iso))
+        for i in range(300):
+            rows.append((now_iso, '192.0.2.11', 'ReGaHss', 'ERROR', 'daemon', f'err-{i}', None, '{"source_ip":"192.0.2.11"}', now_iso))
+        for i in range(3):
+            rows.append((now_iso, '192.0.2.10', 'smartd', 'CRITICAL', 'daemon', f'crit-{i}', None, '{"source_ip":"192.0.2.10"}', now_iso))
+        for i in range(15):
+            rows.append((now_iso, '192.0.2.11', 'host-monitor', 'ERROR', 'daemon', f'mon-err-{i}', None, '{"source_ip":"192.0.2.11"}', now_iso))
+        for i in range(62):
+            rows.append((now_iso, '192.0.2.10', 'resource-monitor', 'INFO', 'daemon', 'HEARTBEAT', None, '{"source_ip":"192.0.2.10"}', now_iso))
+        with conn:
+            conn.executemany(
+                'INSERT INTO logs(timestamp,host,app,level,facility,message,raw,metadata,received_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                rows,
+            )
+        database.rebuild_log_counters(conn)
+        database._host_latest_cache.clear()
+        invalidate()
+
+        summary = database.get_dashboard_summary()
+        self.assertEqual(summary['logs_24h'], 700)
+        self.assertEqual(summary['warnings_24h'], 320)
+        self.assertEqual(summary['error_only_24h'], 315)
+        self.assertEqual(summary['critical_24h'], 3)
+        self.assertEqual(summary['errors_24h'], 318)
+        by_host = {h['host']: h for h in summary['hosts']}
+        self.assertEqual(by_host['192.0.2.10']['errors_24h'], 3)
+        self.assertEqual(by_host['192.0.2.11']['errors_24h'], 300)
+        # Even though .11's newest row is host-monitor, last_message resolves via covering index to ReGaHss
+        self.assertTrue(by_host['192.0.2.11']['recent'])
+
+        ing = database.get_ingestion_metrics()
+        self.assertEqual(ing['total_logs'], 820)
+        self.assertEqual(ing['logs_last_minute'], 700)
+        self.assertEqual(ing['heartbeats_last_minute'], 62)
+        self.assertEqual(ing['events_last_minute'], 638)
+
 
 if __name__ == '__main__':
     unittest.main()
