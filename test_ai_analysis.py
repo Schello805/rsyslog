@@ -22,6 +22,7 @@ class AIAnalysisTests(unittest.TestCase):
         self.override.start()
         database.init_db()
         ai._snapshots.clear()
+        ai._models_cache.clear()
         self.app = FastAPI()
         self.app.include_router(ai.router)
 
@@ -297,6 +298,65 @@ class AIAnalysisTests(unittest.TestCase):
             self.assertEqual(response.status_code,200)
             self.assertFalse(response.json()['cache_saved'])
             self.assertEqual(response.json()['analysis'],'Useful analysis')
+        self.run_api(check)
+
+    def test_live_model_listing_filters_modalities_caches_and_protects_keys(self):
+        async def check(client):
+            # 1. Unconfigured provider returns empty list cleanly without outbound call
+            unconf = await client.request('POST', '/api/ai/models', json={'provider': 'openai'})
+            self.assertEqual(unconf.status_code, 200)
+            self.assertFalse(unconf.json()['configured'])
+            self.assertEqual(unconf.json()['models'], [])
+
+            # 2. Gemini filters out embeddings/imagen/tts and prioritizes current text models
+            database.set_setting('ai_gemini_key', 'gem-secret')
+            gem_payload = {
+                'models': [
+                    {'name': 'models/text-embedding-004', 'supportedGenerationMethods': ['embedContent']},
+                    {'name': 'models/gemini-2.5-flash-preview-tts', 'supportedGenerationMethods': ['generateContent']},
+                    {'name': 'models/gemini-2.0-flash-001', 'displayName': 'Gemini 2.0 Flash 001', 'supportedGenerationMethods': ['generateContent']},
+                    {'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash', 'supportedGenerationMethods': ['generateContent']},
+                    {'name': 'models/gemini-2.5-pro', 'displayName': 'Gemini 2.5 Pro', 'supportedGenerationMethods': ['generateContent']},
+                ]
+            }
+            mock_gem = AsyncMock(return_value=httpx.Response(200, json=gem_payload))
+            with patch.object(ai.httpx.AsyncClient, 'get', new=mock_gem):
+                res1 = await client.request('POST', '/api/ai/models', json={'provider': 'gemini'})
+                res2 = await client.request('POST', '/api/ai/models', json={'provider': 'gemini'})
+                self.assertEqual(mock_gem.await_count, 1)  # 5-min cache hit on second call
+                res3 = await client.request('POST', '/api/ai/models', json={'provider': 'gemini', 'refresh': True})
+                self.assertEqual(mock_gem.await_count, 2)
+            self.assertEqual(res1.status_code, 200)
+            self.assertNotIn('gem-secret', res1.text)
+            gem_ids = [m['id'] for m in res3.json()['models']]
+            self.assertEqual(gem_ids, ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash-001'])
+
+            # 3. OpenAI filters out whisper/tts/dall-e/embeddings/realtime and accepts unsaved typed key
+            oai_payload = {
+                'data': [
+                    {'id': 'whisper-1', 'created': 100},
+                    {'id': 'text-embedding-3-small', 'created': 100},
+                    {'id': 'gpt-4o-realtime-preview', 'created': 200},
+                    {'id': 'dall-e-3', 'created': 100},
+                    {'id': 'gpt-4o-2024-11-20', 'created': 300},
+                    {'id': 'gpt-4.1', 'created': 400},
+                    {'id': 'gpt-5-mini', 'created': 500},
+                ]
+            }
+            with patch.object(ai.httpx.AsyncClient, 'get', new=AsyncMock(return_value=httpx.Response(200, json=oai_payload))):
+                oai_res = await client.request('POST', '/api/ai/models', json={'provider': 'openai', 'key': 'unsaved-oai-key'})
+            self.assertEqual(oai_res.status_code, 200)
+            self.assertNotIn('unsaved-oai-key', oai_res.text)
+            oai_ids = [m['id'] for m in oai_res.json()['models']]
+            self.assertEqual(oai_ids, ['gpt-5-mini', 'gpt-4.1', 'gpt-4o-2024-11-20'])
+
+            # 4. Upstream 401 error never echoes secret key; cross-origin is blocked
+            with patch.object(ai.httpx.AsyncClient, 'get', new=AsyncMock(return_value=httpx.Response(401, text='unsaved-oai-key'))):
+                err_res = await client.request('POST', '/api/ai/models', json={'provider': 'openai', 'key': 'unsaved-oai-key', 'refresh': True})
+            self.assertEqual(err_res.status_code, 502)
+            self.assertNotIn('unsaved-oai-key', err_res.text)
+            forbidden = await client.request('POST', '/api/ai/models', json={'provider': 'openai'}, headers={'Origin': 'https://evil.example'})
+            self.assertEqual(forbidden.status_code, 403)
         self.run_api(check)
 
 

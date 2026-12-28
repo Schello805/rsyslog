@@ -9,33 +9,158 @@
         if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Eingaben prüfen oder erneut versuchen.');
         return data;
     }
+    const CUSTOM_VALUE = '__custom__';
+    function getSelectedModel(provider) {
+        const sel = byId(`ai-${provider}-model`);
+        if (!sel) return '';
+        if (sel.tagName === 'SELECT' && sel.value === CUSTOM_VALUE) {
+            return (byId(`ai-${provider}-model-custom`)?.value || '').trim();
+        }
+        return sel.value.trim();
+    }
+    function syncCustomModelInput(provider) {
+        const sel = byId(`ai-${provider}-model`);
+        const customInput = byId(`ai-${provider}-model-custom`);
+        if (!sel || !customInput || sel.tagName !== 'SELECT') return;
+        const isCustom = sel.value === CUSTOM_VALUE;
+        customInput.hidden = !isCustom;
+        if (isCustom && !customInput.value) customInput.focus();
+    }
+    function populateModelSelect(provider, currentModel, models, { configured = false, errorMsg = '' } = {}) {
+        const sel = byId(`ai-${provider}-model`);
+        const hint = byId(`ai-${provider}-models-hint`);
+        const customInput = byId(`ai-${provider}-model-custom`);
+        if (!sel) return;
+        if (sel.tagName !== 'SELECT') {
+            sel.value = currentModel || '';
+            return;
+        }
+        sel.replaceChildren();
+        const list = Array.isArray(models) ? models : [];
+        const hasCurrentInList = Boolean(currentModel) && list.some(m => m.id === currentModel);
+
+        if (currentModel && !hasCurrentInList) {
+            const savedOpt = new Option(
+                list.length ? `${currentModel} (gespeichert – nicht in Anbieterliste)` : currentModel,
+                currentModel
+            );
+            sel.add(savedOpt);
+        }
+
+        const currentGroup = list.filter(m => m.group !== 'snapshot');
+        const snapshotGroup = list.filter(m => m.group === 'snapshot');
+        if (currentGroup.length) {
+            const grp = document.createElement('optgroup');
+            grp.label = 'Aktuelle Modelle';
+            for (const m of currentGroup) grp.append(new Option(m.label || m.id, m.id));
+            sel.append(grp);
+        }
+        if (snapshotGroup.length) {
+            const grp = document.createElement('optgroup');
+            grp.label = 'Weitere Versionen & Snapshots';
+            for (const m of snapshotGroup) grp.append(new Option(m.label || m.id, m.id));
+            sel.append(grp);
+        }
+
+        sel.add(new Option('Eigene Modell-ID manuell eingeben …', CUSTOM_VALUE));
+
+        if (currentModel) {
+            sel.value = currentModel;
+        } else if (list.length) {
+            sel.value = list[0].id;
+        }
+        if (customInput) customInput.hidden = (sel.value !== CUSTOM_VALUE);
+
+        if (hint) {
+            hint.className = 'text-xs mt-1 text-slate-500';
+            if (errorMsg) {
+                hint.className = 'text-xs mt-1 text-rose-700';
+                hint.textContent = errorMsg;
+            } else if (!configured && !list.length) {
+                hint.textContent = 'API-Key oben eintragen, um die aktuellen Modelle automatisch zu laden.';
+            } else if (list.length && currentModel && !hasCurrentInList) {
+                hint.className = 'text-xs mt-1 text-amber-700 font-medium';
+                hint.textContent = `Gespeichertes Modell „${currentModel}“ wurde beim Anbieter nicht gefunden – bitte ein verfügbares Modell aus dem Dropdown wählen.`;
+            } else if (list.length) {
+                hint.textContent = `${list.length} aktuelle Modelle live vom Anbieter geladen.`;
+            } else {
+                hint.textContent = 'Keine kompatiblen Textmodelle vom Anbieter gemeldet.';
+            }
+        }
+    }
+    async function loadProviderModels(provider, { refresh = false, currentModel = '' } = {}) {
+        const sel = byId(`ai-${provider}-model`);
+        const hint = byId(`ai-${provider}-models-hint`);
+        const refreshBtn = byId(`ai-refresh-${provider}`);
+        if (!sel || sel.tagName !== 'SELECT') return;
+        const preserveModel = currentModel || (sel.value !== CUSTOM_VALUE ? sel.value : '') || '';
+        const typedKey = (byId(`ai-${provider}-key`)?.value || '').trim();
+        if (hint) {
+            hint.className = 'text-xs mt-1 text-slate-500';
+            hint.textContent = 'Lade verfügbare Modelle vom Anbieter …';
+        }
+        if (refreshBtn) refreshBtn.disabled = true;
+        try {
+            const data = await api('models', { provider, key: typedKey, refresh });
+            const chosen = preserveModel || data.current_model || '';
+            populateModelSelect(provider, chosen, data.models || [], { configured: Boolean(data.configured) });
+        } catch (error) {
+            populateModelSelect(provider, preserveModel, [], { configured: true, errorMsg: error.message });
+        } finally {
+            if (refreshBtn) refreshBtn.disabled = false;
+        }
+    }
     function settingsStatus(data) {
         for (const provider of ['openai', 'gemini']) {
             byId(`ai-${provider}-status`).textContent = data[provider].configured ? 'Schlüssel gespeichert' : 'Kein Schlüssel gespeichert';
-            byId(`ai-${provider}-model`).value = data[provider].model;
             const keyField = byId(`ai-${provider}-key`);
             keyField.value = '';
             // A placeholder signals saved credentials without submitting a dummy key.
             keyField.placeholder = data[provider].configured ? '********' : 'Neuen Schlüssel eingeben';
             keyField.setAttribute('aria-describedby', `ai-${provider}-status`);
             byId(`ai-${provider}-delete`).checked = false;
+            populateModelSelect(provider, data[provider].model, [], { configured: data[provider].configured });
+            if (data[provider].configured) {
+                loadProviderModels(provider, { currentModel: data[provider].model });
+            }
         }
     }
     if (byId('ai-save')) {
-        for (const provider of ['openai','gemini']) byId(`ai-check-${provider}`).addEventListener('click', async () => {
-            const button = byId(`ai-check-${provider}`); button.disabled = true;
-            byId('ai-settings-result').textContent = 'Prüfe gespeicherten Schlüssel und Modellzugriff (max. 12 Sekunden) …';
-            try { const data = await api('check', {provider}); byId('ai-settings-result').textContent = data.message; }
-            catch (error) { byId('ai-settings-result').textContent = error.message; }
-            finally { button.disabled = false; }
-        });
+        for (const provider of ['openai','gemini']) {
+            const sel = byId(`ai-${provider}-model`);
+            if (sel && sel.tagName === 'SELECT') {
+                sel.addEventListener('change', () => syncCustomModelInput(provider));
+            }
+            const refreshBtn = byId(`ai-refresh-${provider}`);
+            if (refreshBtn) {
+                refreshBtn.addEventListener('click', () => loadProviderModels(provider, { refresh: true }));
+            }
+            const keyField = byId(`ai-${provider}-key`);
+            if (keyField) {
+                keyField.addEventListener('change', () => {
+                    if (keyField.value.trim()) loadProviderModels(provider, { refresh: true });
+                });
+            }
+            byId(`ai-check-${provider}`).addEventListener('click', async () => {
+                const button = byId(`ai-check-${provider}`); button.disabled = true;
+                const selectedModel = getSelectedModel(provider);
+                const typedKey = (byId(`ai-${provider}-key`)?.value || '').trim();
+                byId('ai-settings-result').textContent = 'Prüfe Schlüssel und gewähltes Modell (max. 12 Sekunden) …';
+                try {
+                    const data = await api('check', { provider, model: selectedModel, key: typedKey });
+                    byId('ai-settings-result').textContent = data.message;
+                }
+                catch (error) { byId('ai-settings-result').textContent = error.message; }
+                finally { button.disabled = false; }
+            });
+        }
         api('settings').then(settingsStatus).catch(error => {byId('ai-settings-result').textContent = error.message;});
         byId('ai-save').addEventListener('click', async () => {
             const button = byId('ai-save'); button.disabled = true;
             try {
                 const body = {};
                 for (const provider of ['openai', 'gemini']) body[provider] = {
-                    key: byId(`ai-${provider}-key`).value.trim(), model: byId(`ai-${provider}-model`).value.trim(),
+                    key: byId(`ai-${provider}-key`).value.trim(), model: getSelectedModel(provider),
                     delete: byId(`ai-${provider}-delete`).checked
                 };
                 settingsStatus(await api('settings', body));

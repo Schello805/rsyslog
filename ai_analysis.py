@@ -1,5 +1,6 @@
 """Explicit, bounded log analysis; provider credentials are never returned to the browser."""
 import asyncio
+import hashlib
 import json
 import re
 import secrets
@@ -23,6 +24,7 @@ from database import (
 
 router = APIRouter(prefix='/api/ai')
 _snapshots = {}
+_models_cache = {}
 _busy = asyncio.Lock()
 ANALYSIS_TIMEOUT_SECONDS = 60
 DEFAULT_MODELS = {'openai': 'gpt-5.6-terra', 'gemini': 'gemini-3.8-flash'}
@@ -261,15 +263,142 @@ def generation_options(provider, model):
 
 class ProviderCheck(BaseModel):
     provider: Literal['openai','gemini']
+    model: str = Field('', max_length=120)
+    key: str = Field('', max_length=1024)
+
+
+class ModelsRequest(BaseModel):
+    provider: Literal['openai', 'gemini']
+    key: str = Field('', max_length=1024)
+    refresh: bool = False
+
+
+def _filter_and_sort_models(provider: str, payload: dict) -> list[dict]:
+    items: list[tuple[tuple, dict]] = []
+    seen: set[str] = set()
+    if provider == 'gemini':
+        excluded_tokens = (
+            'embedding', 'imagen', 'veo', 'aqa', '-tts', 'tts-',
+            'native-audio', '-audio', '-image', 'image-generation',
+            'robotics', 'computer-use',
+        )
+        for raw in (payload.get('models') or []):
+            if not isinstance(raw, dict):
+                continue
+            methods = raw.get('supportedGenerationMethods') or []
+            if 'generateContent' not in methods:
+                continue
+            mid = str(raw.get('name') or '').removeprefix('models/').strip()
+            if not re.fullmatch(r'[a-zA-Z0-9._-]{1,120}', mid) or mid in seen:
+                continue
+            ml = mid.lower()
+            if any(tok in ml for tok in excluded_tokens):
+                continue
+            seen.add(mid)
+            display = str(raw.get('displayName') or '').strip()
+            label = f'{mid} · {display}' if (display and display.lower() != ml) else mid
+            is_snapshot = bool(re.search(r'(-\d{3}$|-\d{2}-\d{2}|-\d{4}|-exp)', ml))
+            m_ver = re.match(r'^gemini-(\d+)(?:\.(\d+))?', ml)
+            major = int(m_ver.group(1)) if m_ver else (0 if ml.startswith('gemini') else -1)
+            minor = int(m_ver.group(2) or 0) if m_ver else 0
+            tier = 2 if 'pro' in ml else (1 if 'flash' in ml and 'lite' not in ml else 0)
+            group = 'snapshot' if is_snapshot else 'current'
+            sort_key = (0 if group == 'current' else 1, -major, -minor, -tier, ml)
+            items.append((sort_key, {'id': mid, 'label': label, 'group': group}))
+    else:
+        allowed_prefixes = ('gpt-', 'o1', 'o3', 'o4', 'o5', 'chatgpt-')
+        excluded_tokens = (
+            'realtime', 'audio', 'transcribe', 'tts', 'whisper', 'dall-e',
+            'image', 'embedding', 'moderation', 'instruct', 'search',
+            'sora', 'babbage', 'davinci',
+        )
+        for raw in (payload.get('data') or []):
+            if not isinstance(raw, dict):
+                continue
+            mid = str(raw.get('id') or '').strip()
+            if not re.fullmatch(r'[a-zA-Z0-9._-]{1,120}', mid) or mid in seen:
+                continue
+            ml = mid.lower()
+            if not ml.startswith(allowed_prefixes) or any(tok in ml for tok in excluded_tokens):
+                continue
+            seen.add(mid)
+            is_snapshot = bool(re.search(r'(-\d{4}-\d{2}-\d{2}|-\d{4}$|-preview-\d)', ml))
+            group = 'snapshot' if is_snapshot else 'current'
+            created = int(raw.get('created') or 0) if isinstance(raw.get('created'), (int, float)) else 0
+            m_gpt = re.match(r'^gpt-(\d+)(?:\.(\d+))?', ml)
+            m_o = re.match(r'^o(\d+)', ml)
+            if m_gpt:
+                fam = (int(m_gpt.group(1)) * 10) + int(m_gpt.group(2) or 0)
+            elif m_o:
+                fam = 45 + int(m_o.group(1))
+            else:
+                fam = 10
+            sort_key = (0 if group == 'current' else 1, -fam, -created, ml)
+            items.append((sort_key, {'id': mid, 'label': mid, 'group': group}))
+
+    items.sort(key=lambda pair: pair[0])
+    return [entry for _, entry in items[:150]]
+
+
+@router.post('/models')
+async def list_models(body: ModelsRequest, request: Request):
+    same_origin(request)
+    supplied_key = body.key.strip()
+    if any(ord(char) < 32 or ord(char) > 126 for char in supplied_key):
+        raise HTTPException(400, 'Ungültiger API-Schlüssel.')
+    key = supplied_key or get_setting(f'ai_{body.provider}_key', '')
+    current_model = get_setting(f'ai_{body.provider}_model', DEFAULT_MODELS[body.provider])
+    if not key:
+        return {'configured': False, 'provider': body.provider, 'models': [], 'current_model': current_model}
+
+    cache_id = (body.provider, hashlib.sha256(key.encode('utf-8')).hexdigest())
+    now = time.monotonic()
+    if not body.refresh:
+        cached = _models_cache.get(cache_id)
+        if cached and (now - cached[0] < 300):
+            return {'configured': True, 'provider': body.provider, 'models': cached[1], 'current_model': current_model}
+
+    try:
+        async with asyncio.timeout(12), httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+            if body.provider == 'gemini':
+                response = await client.get(
+                    'https://generativelanguage.googleapis.com/v1beta/models',
+                    params={'pageSize': 200},
+                    headers={'x-goog-api-key': key},
+                )
+            else:
+                response = await client.get(
+                    'https://api.openai.com/v1/models',
+                    headers={'Authorization': f'Bearer {key}'},
+                )
+        if response.status_code != 200:
+            raise HTTPException(502, provider_error(response, body.provider, 'models', key))
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError('Invalid models response')
+        models = _filter_and_sort_models(body.provider, payload)
+        if len(_models_cache) >= 16:
+            _models_cache.clear()
+        _models_cache[cache_id] = (now, models)
+        return {'configured': True, 'provider': body.provider, 'models': models, 'current_model': current_model}
+    except HTTPException:
+        raise
+    except (TimeoutError, httpx.TimeoutException):
+        raise HTTPException(504, 'Modellabruf nach maximal 12 Sekunden abgebrochen. Verbindung prüfen.') from None
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        raise HTTPException(502, 'Modellliste konnte nicht vom Anbieter geladen werden.') from None
 
 
 @router.post('/check')
 async def check_provider(body: ProviderCheck, request: Request):
     same_origin(request)
-    key = get_setting(f'ai_{body.provider}_key', '')
-    model = get_setting(f'ai_{body.provider}_model', DEFAULT_MODELS[body.provider])
+    supplied_key = body.key.strip()
+    if any(ord(char) < 32 or ord(char) > 126 for char in supplied_key):
+        raise HTTPException(400, 'Ungültiger API-Schlüssel.')
+    key = supplied_key or get_setting(f'ai_{body.provider}_key', '')
+    model = body.model.strip() or get_setting(f'ai_{body.provider}_model', DEFAULT_MODELS[body.provider])
     if not key or not re.fullmatch(r'[a-zA-Z0-9._-]{1,120}', model):
-        raise HTTPException(400, 'Bitte zuerst Schlüssel und gültige Modell-ID speichern.')
+        raise HTTPException(400, 'Bitte zuerst Schlüssel und gültige Modell-ID auswählen oder speichern.')
     try:
         async with asyncio.timeout(12), httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
             if body.provider == 'gemini':
