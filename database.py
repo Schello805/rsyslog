@@ -1867,45 +1867,12 @@ def get_dashboard_summary():
             totals['errors_24h'] = totals['error_only_24h'] + totals['critical_24h']
 
             if totals['errors_24h'] > 0 and host_items:
-                err_ids = set()
-                for lv in ('ERROR', 'CRITICAL', 'EMERGENCY', 'ALERT'):
-                    err_ids.update(
-                        r[0]
-                        for r in conn.execute(
-                            "SELECT id FROM logs INDEXED BY idx_logs_level WHERE level = ? AND id >= ?",
-                            (lv, min_recent_id),
-                        )
-                    )
-                if err_ids:
-                    err_ids.difference_update(
-                        r[0]
-                        for r in conn.execute(
-                            "SELECT id FROM logs INDEXED BY idx_logs_app WHERE app = 'host-monitor' AND id >= ?",
-                            (min_recent_id,),
-                        )
-                    )
-                if err_ids:
-                    if len(err_ids) <= 256:
-                        placeholders = ','.join('?' for _ in err_ids)
-                        for r in conn.execute(
-                            f"SELECT host, COUNT(*) AS n FROM logs WHERE id IN ({placeholders}) GROUP BY host",
-                            tuple(err_ids),
-                        ):
-                            errors_by_host[r['host']] = int(r['n'])
-                    else:
-                        min_err_id = min(err_ids)
-                        max_err_id = max(err_ids)
-                        for h, _ in host_items:
-                            cnt = sum(
-                                1
-                                for r in conn.execute(
-                                    "SELECT id FROM logs INDEXED BY idx_logs_host WHERE host = ? AND id BETWEEN ? AND ?",
-                                    (h, min_err_id, max_err_id),
-                                )
-                                if r[0] in err_ids
-                            )
-                            if cnt > 0:
-                                errors_by_host[h] = cnt
+                # Aggregate only matching errors in SQLite. Avoid transferring every
+                # host's INFO/WARN row IDs into Python for a membership test.
+                for row in conn.execute("""SELECT host, COUNT(*) AS n FROM logs INDEXED BY idx_logs_level
+                        WHERE level IN ('ERROR','CRITICAL','EMERGENCY','ALERT')
+                        AND id >= ? AND app <> 'host-monitor' GROUP BY host""", (min_recent_id,)):
+                    errors_by_host[row['host']] = row['n']
         else:
             for row in conn.execute(f"""SELECT host,level,COUNT(*) AS n,SUM(app <> 'host-monitor') AS device_n FROM logs INDEXED BY idx_logs_level
                     WHERE level IN ('WARN','WARNING','ERROR','CRITICAL','EMERGENCY','ALERT') AND id >= ? AND {recent}
@@ -2080,10 +2047,11 @@ def get_dashboard_summary():
             entry['metadata'] = json.loads(entry['metadata'] or '{}')
         return result
     from incidents import open_count
-    expire_stale_pending_hosts()
+    # Expiry writes run in maintenance. Keep the dashboard read-only.
     pending_rows = conn.execute(
         "SELECT host, reported_host, sample_app, sample_message, first_seen, last_seen, seen_count "
-        "FROM host_approvals WHERE status='pending' ORDER BY last_seen DESC"
+        "FROM host_approvals WHERE status='pending' AND last_seen >= ? ORDER BY last_seen DESC",
+        (now - PENDING_APPROVAL_TTL_DAYS * 86400,),
     ).fetchall()
     pending_hosts = []
     for prow in pending_rows:

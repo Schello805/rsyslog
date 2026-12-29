@@ -347,6 +347,31 @@ async def api_hosts():
     return {"hosts": get_monitored_hosts(), "udp_dropped": server_manager.dropped}
 
 
+@app.get("/api/dashboard/recent")
+def dashboard_recent():
+    """Bound the first paint to the newest rows even during a cold summary refresh."""
+    from database import get_db_connection
+    conn = get_db_connection()
+    rows = conn.execute("""SELECT id, timestamp, received_at, host, app, level, facility,
+        message, COALESCE(raw,message) AS raw, metadata FROM logs ORDER BY id DESC LIMIT 100""")
+    latest, attention = [], []
+    for row in rows:
+        if row['app'] == 'resource-monitor' and row['message'] == 'HEARTBEAT':
+            continue
+        item = dict(row)
+        try:
+            item['metadata'] = json.loads(item['metadata'] or '{}')
+        except ValueError:
+            item['metadata'] = {}
+        if len(latest) < 6:
+            latest.append(item)
+        if item['level'] in ('WARN','WARNING','ERROR','CRITICAL','ALERT','EMERGENCY'):
+            attention.append(item)
+        if len(attention) >= 6:
+            break
+    return {'latest': latest, 'attention': attention}
+
+
 @app.get("/api/dashboard")
 async def api_dashboard():
     from monitoring import collect_dashboard_payload

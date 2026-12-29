@@ -23,13 +23,13 @@ async def observe_log(log):
 
 
 async def maintenance():
-    from metrics_cache import refresh as refresh_snapshot
+    from metrics_cache import snapshot
     last_cleanup = 0
     last_storage_warning = float('-inf')
     # Pre-warm the dashboard snapshot immediately on startup so opening or waking
     # a browser tab responds from RAM without waiting on cold disk pages.
     try:
-        await asyncio.to_thread(refresh_snapshot, 'dashboard', collect_dashboard_payload)
+        await asyncio.to_thread(snapshot, 'dashboard', 10, collect_dashboard_payload, 180)
     except Exception:
         logger.exception('Initial dashboard warm-up failed')
     # Let initial HTTP requests settle before disk-heavy retention/trim runs.
@@ -70,7 +70,7 @@ async def maintenance():
         except Exception:
             logger.exception('Background maintenance failed')
         try:
-            await asyncio.to_thread(refresh_snapshot, 'dashboard', collect_dashboard_payload)
+            await asyncio.to_thread(snapshot, 'dashboard', 10, collect_dashboard_payload, 180)
         except Exception:
             logger.exception('Background dashboard refresh failed')
         await asyncio.sleep(30)

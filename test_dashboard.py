@@ -277,6 +277,24 @@ class DashboardTests(unittest.TestCase):
             conn.execute('UPDATE resource_samples SET sampled_at=?', (time.time()-200,))
         self.assertTrue(database.get_dashboard_summary()['hosts'][0]['resources']['stale'])
 
+    def test_dashboard_preview_and_large_host_error_counts(self):
+        import main
+        conn = database.get_db_connection()
+        with conn:
+            conn.executemany("""INSERT INTO logs(host,app,level,message,timestamp,received_at)
+                VALUES(?,?,?,?,datetime('now'),datetime('now'))""",
+                [('192.0.2.1','app','ERROR','example')]*300 +
+                [('192.0.2.2','app','INFO','recent')]*300 +
+                [('192.0.2.2','resource-monitor','INFO','HEARTBEAT')])
+        with patch.object(database,'get_dashboard_summary',side_effect=AssertionError):
+            preview = main.dashboard_recent()
+            self.assertEqual(len(preview['latest']),6)
+            self.assertEqual(preview['latest'][0]['message'],'recent')
+            self.assertFalse(preview['attention'])
+        summary=database.get_dashboard_summary()
+        self.assertEqual({h['host']:h['errors_24h'] for h in summary['hosts']},
+                         {'192.0.2.1':300,'192.0.2.2':0})
+
     def test_old_events_do_not_count_as_current_attention(self):
         database.insert_log('192.0.2.4', 'app', 'ERROR', '192.0.2.4')
         with database.get_db_connection() as connection:

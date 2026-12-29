@@ -2811,6 +2811,18 @@
             for (const id of ['overview-attention','overview-latest','overview-devices']) document.getElementById(id).replaceChildren();
             document.getElementById('dashboard-updated').textContent = 'Logs gelöscht · Überblick wird neu geladen …';
         }
+        async function showRecentWhileLoading(controller) {
+            if (lastDashboardData || dashboardRequestController !== controller || activeWorkflow() !== 'overview') return;
+            try {
+                const response = await fetch('/api/dashboard/recent', {cache:'no-store', signal:controller.signal});
+                if (!response.ok) return;
+                const data = await response.json();
+                if (lastDashboardData || dashboardRequestController !== controller || activeWorkflow() !== 'overview') return;
+                renderOverviewEvents('overview-latest', data.latest, 'Keine Ereignisse in den letzten 100 Eingängen.');
+                renderOverviewEvents('overview-attention', data.attention, 'Die Auswertung der letzten 24 Stunden läuft …', {maxAgeMs:86400000});
+                document.getElementById('dashboard-updated').textContent = 'Vorschau der letzten 100 Eingänge · Kennzahlen werden berechnet …';
+            } catch (_) { /* The full dashboard request owns retry handling. */ }
+        }
         async function fetchStats({ force = false, wake = false, replaceInFlight = false } = {}) {
             if (document.hidden || !['overview', 'devices'].includes(activeWorkflow())) return;
             const now = Date.now();
@@ -2833,6 +2845,7 @@
             const controller = new AbortController();
             dashboardRequestController = controller;
             dashboardRequestStartedAt = now;
+            const previewTimer = setTimeout(() => showRecentWhileLoading(controller), 450);
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
                 const response = await fetch('/api/dashboard', {cache:'no-store', signal:controller.signal});
@@ -2853,6 +2866,7 @@
                     dashboardRetryTimer = setTimeout(() => fetchStats({ force: true, wake: true }), 2500);
                 }
             } finally {
+                clearTimeout(previewTimer);
                 clearTimeout(timer);
                 if (dashboardRequestController === controller) {
                     dashboardRequestController = null;
