@@ -266,7 +266,7 @@
         </section>
         <section data-panel="logs" hidden class="space-y-3.5">
         <!-- Unified Filter, Search & Actions Card -->
-        <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3.5">
+        <div id="review-filters" class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3.5">
             <!-- Top Bar: Result Summary & Primary Actions -->
             <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
                 <div class="flex flex-wrap items-center gap-2 text-xs text-slate-600">
@@ -509,7 +509,23 @@
         </div>
         <!-- Log Table Card -->
         <div class="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-            <div class="overflow-x-auto">
+            <div class="review-tools">
+                <label><input id="group-logs" type="checkbox" checked> Gleiche auf dieser Seite bündeln</label>
+                <label><input id="quiet" type="checkbox" checked> Routine und Regeln ausblenden</label>
+                <select id="review-state" aria-label="Bearbeitungsstatus"><option value="all">Alle Status</option><option value="new">Neu</option><option value="working">In Bearbeitung</option><option value="done">Erledigt</option><option value="ignored">Ignoriert</option><option value="starred">★ Markiert</option></select>
+                <button id="select-page">Seite auswählen / abwählen</button>
+                <button id="new-logs" hidden>Neue Meldungen laden</button>
+                <span id="bulk" hidden><span id="selection-count"></span> <select id="bulk-state" aria-label="Sammelaktion"><option value="done">Erledigt</option><option value="working">In Bearbeitung</option><option value="ignored">Ignoriert</option><option value="new">Neu</option><option value="star">Markieren</option><option value="unstar">Markierung entfernen</option></select> <button id="bulk-apply">Anwenden</button></span>
+                <details id="review-options"><summary>Mehrfachfilter und Regeln</summary>
+                <p>Mehrfachauswahl ersetzt den jeweiligen Einzelfilter für die Tabelle. Zeitverlauf, Export und KI verwenden die bisherigen Hauptfilter.</p>
+                <label>Hosts <select multiple id="many-host"></select></label>
+                <label>Dienste <select multiple id="many-app"></select></label>
+                <label>Level <select multiple id="many-level"></select></label>
+                <input id="omit-text" placeholder="Text ausschließen" aria-label="Text ausschließen">
+                <button id="review-apply">Anwenden</button> <button id="review-reset">Zurücksetzen</button>
+                <p>Regeln für identische Meldungen je Host und Dienst</p><div id="quiet-list"></div></details>
+            </div>
+            <div class="overflow-x-auto review-scroll">
                 <table id="logs-table" class="log-table w-full text-left border-collapse text-sm" aria-label="Syslog-Meldungen">
                     <thead>
                         <tr class="bg-slate-50/60 border-b border-slate-200 text-xs font-semibold text-slate-600 uppercase tracking-wider">
@@ -563,9 +579,11 @@
                 <button id="host-name-save" type="submit" class="px-4 py-2 bg-sky-700 text-white rounded-lg text-sm">Speichern</button></div>
         </form>
     </dialog>
+    <div id="review-menu" hidden></div>
     <!-- Detail Modal -->
     <div id="detail-modal" class="fixed inset-0 bg-slate-900/35 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
         <div class="bg-white border border-slate-300 rounded-xl max-w-2xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+            <div id="review-detail"></div>
             <div class="flex items-center justify-between border-b border-slate-200 pb-3">
                 <div class="flex items-center space-x-2">
                     <span id="modal-level-badge" class="px-2.5 py-1 rounded text-xs font-bold uppercase">INFO</span>
@@ -1249,13 +1267,8 @@
                 excludedLevels.forEach(lvl => params.append('exclude_level', lvl));
             }
             try {
-                const res = await fetch(`/api/logs?${params.toString()}`, { cache: 'no-store', signal: controller.signal });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const data = await res.json();
-                if (logRequestController !== controller) return;
-                renderTable(data.logs);
-                updatePagination(data.page, data.per_page, data.total, Boolean(data.total_capped));
-                document.getElementById('filtered-count').innerText = data.total_capped ? '10.000+' : Number(data.total || 0).toLocaleString('de-DE');
+                await Review.load(params, controller.signal, isLiveTick);
+                if (controller.signal.aborted) return;
                 if (page === 1) fetchHistogram(!isLiveTick);
             } catch (err) {
                 if ((err.name === 'AbortError' || err.name === 'TimeoutError') && !timedOut) return;
@@ -1342,6 +1355,7 @@
         }
 
         function openLogFilter(level = 'ALL', host = 'ALL', hours = 'ALL', app = 'ALL', search = '') {
+            Review.reset();
             if (host !== 'ALL' && excludedHosts.delete(host)) saveExcludedHosts();
             document.getElementById('filter-search').value = search;
             document.getElementById('filter-since').value = '';
@@ -2894,6 +2908,7 @@
         }
 
         function resetFilters() {
+            Review.reset();
             excludedHosts.clear();
             saveExcludedHosts();
             if (typeof excludedLevels !== 'undefined') {
@@ -3039,6 +3054,7 @@
         // Details Modal
         function openDetailModal(log) {
             activeModalLog = log;
+            Review.detail(log);
             document.getElementById('modal-level-badge').className = `level-badge ${severityClass(log.level)}`;
             document.getElementById('modal-level-badge').innerText = log.level;
             document.getElementById('modal-timestamp').innerText = log.timestamp;
@@ -3518,11 +3534,13 @@
             window.addEventListener('keydown', checkIdleTabOnInteract, { passive: true });
             setInterval(() => {
                 if (logRequestController || !pendingLogRefresh || document.hidden || !isLiveStreamActive || location.hash !== '#logs') return;
+                if (typeof Review !== "undefined" && Review.hold()) return;
                 pendingLogRefresh = false;
                 fetchLogs(currentPage, { isLiveTick: true });
             }, 2000);
         });
     </script>
+    <script src="/assets/review.js"></script>
     <script src="/assets/update-footer.js" defer></script>
 <dialog id="ai-dialog" aria-labelledby="ai-dialog-title" class="bg-white text-slate-900 border border-slate-200 rounded-2xl p-6 w-full max-w-3xl shadow-xl space-y-4" style="max-height:90vh;overflow:auto">
     <div class="flex items-center justify-between gap-4 border-b border-slate-100 pb-3">

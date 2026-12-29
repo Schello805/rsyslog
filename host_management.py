@@ -142,6 +142,7 @@ def remove_hosts(host_list: List[str]) -> int:
         deleted_logs += conn.execute(f'DELETE FROM logs WHERE host IN ({placeholders})', unique_hosts).rowcount
         for table in ('monitored_hosts', 'host_aliases', 'incidents', 'rule_notifications', 'resource_samples', 'resource_history', 'host_approvals'):
             conn.execute(f'DELETE FROM {table} WHERE host IN ({placeholders})', unique_hosts)
+        conn.execute(f'DELETE FROM log_quiet WHERE host IN ({placeholders})', unique_hosts)
         conn.execute(f'DELETE FROM source_dns WHERE ip IN ({placeholders})', unique_hosts)
         conn.execute('DELETE FROM analysis_cache')
         if parsed_rules is not None:
@@ -401,6 +402,7 @@ def approve_host_sync(host: str, name: str = '', replace_host: str = '') -> dict
                 )
             for tbl in ('monitored_hosts', 'host_aliases', 'resource_samples', 'resource_history', 'rule_notifications', 'host_approvals'):
                 conn.execute(f'DELETE FROM {tbl} WHERE host=?', (old_host,))
+            conn.execute('DELETE FROM log_quiet WHERE host=?',(old_host,))
             conn.execute('DELETE FROM source_dns WHERE ip=?', (old_host,))
 
         conn.execute(

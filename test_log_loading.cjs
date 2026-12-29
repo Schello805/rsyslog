@@ -8,10 +8,13 @@ elements['logs-loading']={classList:{remove(){visible=true},add(){visible=false}
 elements['logs-table']={setAttribute(key,value){busy=value}};
 const pending=[];
 const ctx={AbortController,URLSearchParams,console,logRequestController:null,currentPage:1,excludedHosts:new Set(),logSortBy:'timestamp',logSortOrder:'desc',document:{getElementById:id=>elements[id]},fetch:()=>new Promise((resolve,reject)=>pending.push({resolve,reject})),renderTable:logs=>rendered=logs,updatePagination(){},showToast(){toasts++}};
+Object.assign(ctx,{setTimeout,clearTimeout,loadingSpinnerTimer:null,histogramController:null,getCustomRangeIso:()=>({}),syncQuickLevelPills(){},fetchHistogram(){},Review:{async load(params,signal){
+ const res=await ctx.fetch();if(signal.aborted)return;if(!res.ok)throw Error('HTTP '+res.status);ctx.renderTable((await res.json()).logs);
+}}});
 vm.runInNewContext(code,ctx);
 const response=logs=>({ok:true,json:async()=>({logs,page:1,per_page:50,total:logs.length})});
 (async()=>{
- const first=ctx.fetchLogs();assert.equal(visible,true);assert.equal(busy,'true');
+ const first=ctx.fetchLogs();await new Promise(r=>setTimeout(r,180));assert.equal(visible,true);assert.equal(busy,'true');
  const second=ctx.fetchLogs();pending[0].resolve(response(['old']));await first;
  assert.equal(visible,true);assert.equal(rendered,undefined);
  pending[1].resolve(response(['new']));await second;assert.equal(visible,false);assert.equal(busy,'false');assert.equal(rendered[0],'new');

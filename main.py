@@ -701,6 +701,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 from ai_analysis import router as ai_router
+from log_review import router as review_router
+app.include_router(review_router)
 app.include_router(ai_router)
 from incidents import router as incident_router
 app.include_router(incident_router)

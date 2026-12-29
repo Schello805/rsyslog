@@ -310,6 +310,8 @@ def init_db() -> None:
         span = conn.execute('SELECT COALESCE(MAX(id) - MIN(id) + 1, 0) FROM logs').fetchone()[0]
         if span <= 250000:
             rebuild_log_counters(conn)
+    import log_review
+    log_review.initialize(conn)
     from incidents import initialize
     initialize(conn)
     if not conn.execute("SELECT 1 FROM settings WHERE key='migration_quiet_availability_v1'").fetchone():
@@ -659,6 +661,10 @@ def insert_log(
     clean_msg = (message or "").strip()
 
     conn = get_db_connection()
+    if apply_ingestion_rules and clean_app != 'resource-monitor' and conn.execute(
+            "SELECT 1 FROM log_quiet WHERE host=? AND app=? AND message=? AND action='discard'",
+            (clean_host,clean_app,clean_msg)).fetchone():
+        return None
     is_heartbeat = (clean_app == 'resource-monitor' and clean_msg == 'HEARTBEAT')
     if apply_ingestion_rules:
         from storage_policy import can_accept

@@ -493,3 +493,11 @@ Die App führt den Deinstallationsbefehl nicht selbst auf dem Client aus.
 Nicht erreichbare Geräte erzeugen keine Heartbeat-Alarme oder Entwarnungen; der Online-/Offline-Status bleibt in der Geräteliste sichtbar. Eindeutige eingehende Geräte-Statusmeldungen wie „Device Offline“ oder „Host server is unreachable“ werden vor Speicherung und Alarmierung verworfen. Dienst-, Backup- und sonstige Verbindungsfehler bleiben erhalten. Frühere, intern erzeugte Heartbeat-Alarme werden beim Update zu INFO herabgestuft und aus den Vorfällen entfernt.
 
 Die Logansicht startet in Empfangsreihenfolge (neueste gespeicherte Eingänge zuerst). Diese Reihenfolge nutzt die vorhandenen Datenbankindizes, benötigt keinen Indexaufbau und ist unabhängig von falschen Geräteuhren. Über „Zeitliche Reihenfolge“ bleibt die Sortierung nach Gerätezeitstempel auswählbar. Live-Aktualisierungen warten eine laufende Log-Abfrage ab.
+
+### Logs bearbeiten
+
+Unter „Logs prüfen“ bündelt die Tabelle identische Meldungen derselben Quelle, Anwendung und Stufe auf der aktuellen Seite. Der Pfeil öffnet die Einzelmeldungen. Rechtsklick oder „•••“ öffnet die Aktionen. Status, Sterne und Notizen gelten gemeinsam für alle Benutzer und werden mit der jeweiligen Meldung gelöscht. Die Auswahl der ganzen Seite umfasst auch eingeklappte Zeilen.
+
+„Mehrfachfilter und Regeln“ wirkt auf die Tabelle. Der Zeitverlauf, Export und die KI-Vorschau aus der Werkzeugleiste verwenden die Hauptfilter. Die Einzelanalyse arbeitet mit der angeklickten Meldung. Die angezeigte Trefferzahl ist bei 10.000+ begrenzt.
+
+Ausblenden lässt die Daten und Alarmierung bestehen. Verwerfen verhindert die Speicherung und Alarmierung zukünftiger exakter Treffer für Quelle, Dienst und Text. Monitor-Meldungen sind geschützt. Regeln lassen sich unter „Mehrfachfilter und Regeln“ entfernen.

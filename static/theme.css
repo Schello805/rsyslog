@@ -198,3 +198,26 @@ main, main section, main .grid > *, header a, footer > div { min-width:0; }
     .severity-filter-pill:hover { opacity:1; transform:translateY(-1px); }
 }
 .severity-filter-pill[aria-pressed="true"] { opacity:1; box-shadow:0 0 0 2px #fff, 0 0 0 4px #0284c7; }
+
+.review-tools,#review-detail {display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;padding:12px;background:#f8fafc;border-bottom:1px solid #dbe5ef}
+.review-tools :is(button,input:not([type=checkbox]),select),#review-detail :is(button,select,textarea) {border:1px solid #cbd5e1;border-radius:8px;padding:6px 9px;background:white;max-width:100%}
+.review-tools button,#review-detail button,#review-options summary,#logs-table .review-tag {color:#0369a1}
+#review-options {width:100%;overflow-wrap:anywhere}
+#review-options label {display:inline-grid;margin:6px;max-width:100%}
+#review-options summary {cursor:pointer}
+#review-options p {margin:8px 0;color:#475569}
+.review-scroll {max-height:65vh;overflow:auto}
+#logs-table th {position:sticky;top:0;background:#f1f5f9;z-index:2}
+.review-grip {position:absolute;right:0;top:0;height:100%;width:7px;border-right:1px solid #cbd5e1;cursor:col-resize;touch-action:none}
+#logs-table .review-tag {display:block;font:11px system-ui;margin-top:3px}
+#logs-table .review-star {color:#b45309;font-size:18px;margin-right:6px}
+#review-menu {position:fixed;z-index:100;background:white;border:1px solid #cbd5e1;border-radius:12px;box-shadow:0 12px 40px #0f172a26;padding:6px;max-height:85vh;overflow:auto}
+#review-menu button {display:block;width:100%;padding:7px 12px;text-align:left;font-size:13px}
+#review-menu button:hover {background:#e0f2fe}
+#review-menu button:last-child {color:#be123c}
+#detail-modal {background:transparent;backdrop-filter:none;justify-content:flex-end;padding:0;pointer-events:none}
+#detail-modal>div {pointer-events:auto;height:100%;max-height:100%;max-width:min(540px,100vw);border-radius:0}
+#review-detail textarea {width:100%}
+@media(min-width:1000px) and (min-height:800px) {
+    #review-filters {position:sticky;top:66px;z-index:10;max-height:42vh;overflow:auto}
+}
