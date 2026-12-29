@@ -221,3 +221,22 @@ main, main section, main .grid > *, header a, footer > div { min-width:0; }
 @media(min-width:1000px) and (min-height:800px) {
     #review-filters {position:sticky;top:66px;z-index:10;max-height:42vh;overflow:auto}
 }
+
+/* Keep the event lists in view above the fold. */
+#app-main.compact-overview {max-width:1600px;padding-top:10px}
+.compact-overview nav[aria-label="Arbeitsbereich"] {margin-top:0;padding-bottom:8px;gap:4px}
+.compact-overview .workflow-link {padding:7px 12px}
+.compact-overview [data-panel="overview"],.compact-overview [data-panel="overview"] > * + * {margin-top:12px}
+.compact-overview .overview-metrics {gap:9px}
+.compact-overview .overview-metrics .dashboard-card {padding:9px 13px;border-radius:11px;display:flex;flex-direction:column;align-items:flex-start;justify-content:center}
+.compact-overview .dashboard-number {margin-top:3px;font-size:1.45rem;font-variant-numeric:tabular-nums}
+.compact-overview .dashboard-label.mt-2 {margin-top:3px}
+#overview-storage-warning,#overview-pending-hosts {padding:8px 13px;font-size:13px}
+.overview-status {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px 16px;padding:8px 13px;background:white;border:1px solid #dbe3ee;border-radius:10px}
+#overview-monitoring {padding:0;border:0;font-size:13px}
+.compact-overview #overview-lifecycle-panel,.compact-overview [data-panel="overview"] .p-5 {padding:13px}
+.compact-overview [data-panel="overview"] .gap-6 {gap:12px}
+.compact-overview #overview-lifecycle-list {margin-top:7px}
+.compact-overview [data-panel="overview"] h3 + p {margin-bottom:8px}
+@media(min-width:760px){.compact-overview .overview-metrics {grid-template-columns:repeat(5,minmax(0,1fr))}}
+@media(max-width:759px){.compact-overview .metric-teal {grid-column:span 2;grid-row:1}.compact-overview .overview-metrics .dashboard-card {padding:8px 10px}}

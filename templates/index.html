@@ -124,7 +124,7 @@
     <!-- Main Content Container -->
     <main id="app-main" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
 
-        <div class="flex flex-wrap items-end justify-between gap-4">
+        <div id="workflow-intro" hidden class="flex flex-wrap items-end justify-between gap-4">
             <div><p class="text-xs text-sky-700 font-medium mb-2">BETRIEB</p>
                 <h2 id="workflow-title" class="text-2xl font-semibold tracking-tight">Was braucht Aufmerksamkeit?</h2>
                 <p id="workflow-description" class="text-sm text-slate-600 mt-2">Prüfe den Zustand deiner Umgebung und wähle den nächsten Schritt.</p>
@@ -142,13 +142,15 @@
                 <a href="#devices" class="dashboard-card metric-blue"><p class="dashboard-label">Bekannte Absender</p><p id="overview-known" class="dashboard-number">…</p><p id="overview-recent" class="dashboard-label mt-2">Aktivität wird geladen</p></a>
                 <a href="#logs" class="dashboard-card metric-teal"><p class="dashboard-label">Meldungen · 24 Stunden</p><p id="overview-volume" class="dashboard-number">…</p><p id="overview-rate" class="dashboard-label mt-2">Logs pro Minute werden geladen …</p></a>
                 <button type="button" onclick="openLogFilter('ERROR', 'ALL', '24')" class="dashboard-card metric-red text-left"><p class="dashboard-label">Fehler · 24 Stunden</p><p id="overview-errors" class="dashboard-number text-rose-700">…</p><p class="dashboard-label mt-2">Fehler untersuchen →</p></button>
-                <button type="button" onclick="openLogFilter('CRITICAL_ALL', 'ALL', '24')" class="dashboard-card metric-critical text-left"><p class="dashboard-label">Critical · 24 Stunden</p><p id="overview-critical" class="dashboard-number text-pink-800">…</p><p class="dashboard-label mt-2">Kritische Meldungen prüfen →</p></button>
+                <button type="button" onclick="openLogFilter('CRITICAL_ALL', 'ALL', '24')" class="dashboard-card metric-critical text-left"><p class="dashboard-label">Kritisch · 24 Stunden</p><p id="overview-critical" class="dashboard-number text-pink-800">…</p><p class="dashboard-label mt-2">Kritische Meldungen prüfen →</p></button>
                 <button type="button" onclick="openLogFilter('WARN', 'ALL', '24')" class="dashboard-card metric-amber text-left"><p class="dashboard-label">Warnungen · 24 Stunden</p><p id="overview-warnings" class="dashboard-number text-amber-700">…</p><p class="dashboard-label mt-2">Warnungen prüfen →</p></button>
             </div>
             <a id="overview-pending-hosts" hidden href="#devices" class="block rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-medium text-amber-900 hover:bg-amber-100 transition"></a>
             <a id="overview-storage-warning" hidden href="/settings#system" class="block rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800"></a>
+            <div class="overview-status">
             <a href="#incidents" class="block text-sm text-sky-700"><span id="overview-open-incidents">…</span> offene Vorfälle untersuchen →</a>
             <div id="overview-monitoring" class="rounded-xl border border-slate-200 bg-white/50 px-5 py-3 text-sm text-slate-700">Überwachung wird geladen …</div>
+            </div>
             <section id="overview-lifecycle-panel" hidden class="bg-white border border-rose-200 rounded-2xl p-4 space-y-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                     <h3 id="overview-lifecycle-title" class="text-sm font-semibold text-rose-950">Systemereignisse (OOM-Killer, Neustarts & Dienst-Abstürze · 24 h)</h3>
@@ -2734,18 +2736,18 @@
         function dashboardTime(data) { return new Date(data.measured_at * 1000).toLocaleString('de-DE'); }
         function renderDashboard(data, saved = false) {
                 document.getElementById('overview-known').textContent = data.known_hosts;
-                document.getElementById('overview-open-incidents').textContent = data.open_incidents;
-                document.getElementById('overview-recent').textContent = `${data.recent_hosts} mit Meldungen in den letzten 15 Minuten`;
+                document.getElementById('overview-open-incidents').textContent = Number(data.open_incidents).toLocaleString('de-DE');
+                document.getElementById('overview-recent').textContent = `${data.recent_hosts} aktiv in 15 Min.`;
                 document.getElementById('overview-volume').textContent = data.logs_24h.toLocaleString('de-DE');
-                document.getElementById('overview-rate').textContent = `${data.ingestion.logs_last_minute} Logs in der letzten Minute · Ø ${data.ingestion.logs_per_minute_5m.toLocaleString('de-DE')}/min über 5 min`;
-                document.getElementById('overview-errors').textContent = data.error_only_24h;
-                document.getElementById('overview-critical').textContent = data.critical_24h;
+                document.getElementById('overview-rate').textContent = `${data.ingestion.logs_last_minute}/min · Ø ${data.ingestion.logs_per_minute_5m.toLocaleString('de-DE')}/min (5 Min.)`;
+                document.getElementById('overview-errors').textContent = Number(data.error_only_24h).toLocaleString('de-DE');
+                document.getElementById('overview-critical').textContent = Number(data.critical_24h).toLocaleString('de-DE');
                 const storageWarning = document.getElementById('overview-storage-warning');
                 storageWarning.hidden = !data.storage_policy.warning; storageWarning.textContent = data.storage_policy.message;
-                document.getElementById('overview-warnings').textContent = data.warnings_24h;
+                document.getElementById('overview-warnings').textContent = Number(data.warnings_24h).toLocaleString('de-DE');
                 const lc = data.lifecycle || { oom_count: 0, crash_count: 0, reboot_count: 0, events: [] };
                 const lcQuiet = !lc.events?.length ? ' · Keine OOM-Kills oder Dienst-Ausfälle (24 h)' : '';
-                document.getElementById('overview-monitoring').textContent = `${data.known_hosts} bekannte Absender · ${data.heartbeat_hosts} mit Lebenszeichen-Überwachung · ${data.offline_hosts} davon offline${lcQuiet}`;
+                document.getElementById('overview-monitoring').textContent = `${data.heartbeat_hosts} mit Lebenszeichen · ${data.offline_hosts} offline${lcQuiet}`;
                 renderLifecycleOverview(lc);
                 document.getElementById('offline-badge').textContent = data.offline_hosts ? `(${data.offline_hosts} offline)` : '';
                 const pendingList = data.pending_hosts || [];
@@ -3359,6 +3361,8 @@
                 const active = link.dataset.workflow === key;
                 link.setAttribute('aria-current', active ? 'page' : 'false');
             });
+            document.getElementById('workflow-intro').hidden = key === 'overview';
+            document.getElementById('app-main').classList.toggle('compact-overview', key === 'overview');
             document.getElementById('workflow-title').textContent = copy[key][0];
             document.getElementById('workflow-description').textContent = copy[key][1];
             restoreDashboard();
