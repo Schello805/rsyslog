@@ -1,9 +1,58 @@
 # RSyslog Web
 
-Ein schlanker Syslog-Server mit Weboberfläche für dein Heimnetz oder Homelab.
-Empfängt Logs über UDP, TCP und HTTP, zeigt sie live an und meldet Fehler über
-Telegram oder Ntfy. CPU, RAM und Speicherplatz lassen sich auf Linux-Geräten
-mit dem optionalen Monitoring-Skript überwachen.
+**Der schlanke Syslog-Server mit integrierter KI-Fehlerdiagnose für dein Homelab, Proxmox-Cluster und Heimnetz.**
+
+RSyslog Web empfängt Systemmeldungen über **UDP, TCP und HTTP**, bündelt identische Ereignisse übersichtlich in Echtzeit, überwacht **CPU, RAM, Speicherplatz sowie OOM-Kills/Dienst-Ausfälle** deiner Linux-VMs und LXCs und alarmiert gezielt über **Telegram oder Ntfy**.
+
+---
+
+## ✨ Alleinstellungsmerkmal (USP): KI-Analyse von Logeinträgen auf Knopfdruck
+
+Klassische Syslog-Server sammeln Millionen kryptischer Zeilen – die eigentliche Ursachensuche bleibt jedoch Handarbeit. **RSyslog Web übersetzt kryptische Kernel-, Daemon-, Docker-, Proxmox- oder Reverse-Proxy-Meldungen per Klick in eine verständliche deutsche Fehlerdiagnose** (wahlweise über **OpenAI** oder **Google Gemini**):
+
+- **1-Klick-Einzelanalyse direkt am Logeintrag:** Öffne eine beliebige Meldung in den *Log-Details* (oder über das Zeilenmenü) und klicke auf **„✨ Mit KI analysieren“**. RSyslog Web ermittelt automatisch, wie oft genau dieser Fehler in den letzten 24 Stunden auf dem Host aufgetreten ist, und erlaubt im selben Dialog den nahtlosen Wechsel auf **alle Warnungen dieses Hosts (24 h)**.
+- **Flottenweite Muster- & Korrelationsanalyse:** Über **„✨ Gefilterte Warnungen analysieren“** fasst die App bis zu 100 aktuelle Warnungen und Fehler deiner Filterauswahl samt Häufigkeit und Zeitspanne zusammen – so erkennt die KI sofort Zusammenhänge über mehrere Systeme hinweg (z. B. *Connection refused* am Reverse-Proxy infolge eines *cgroup-OOM-Kills* auf dem Ziel-Container).
+- **Strukturierter Diagnosebericht statt Textwand:** Jede Analyse liefert kompakt auf Deutsch **1. Zusammenfassung & Dringlichkeit**, **2. Wahrscheinliche Ursachen** mit Host-/Dienstbezug, **3. Konkrete, zunächst lesende Diagnoseschritte** und **4. Erfolgsprüfung** – ohne jemals eigenmächtig Befehle auf deinen Systemen auszuführen.
+- **Privacy-First & volle Datenkontrolle:** Es gibt **keine stillen Hintergrund-Uploads**. Vor jedem API-Aufruf siehst du exakt die JSON-Vorschau der zu sendenden Einträge; erkennbare Geheimnisse (`Bearer`-Tokens, API-Keys, Passwörter, URL-Zugangsdaten) werden automatisch als `[ENTFERNT]` maskiert. Über **„Meldungen kopieren“** lässt sich der fertige Analyse-Prompt auch komplett **ohne hinterlegten API-Key** nutzen.
+- **Live-Modellauswahl & lokaler 7-Tage-Cache:** In den Einstellungen lädt ein Dropdown live alle aktuell für deinen API-Key freigeschalteten OpenAI- und Gemini-Modelle. Bereits erstellte Analysen werden lokal in SQLite zwischengespeichert, sodass erneutes Öffnen sofort und ohne doppelte API-Kosten lädt.
+
+![KI-Fehlerdiagnose einer Logmeldung mit Datenvorschau, Token-Maskierung und Ursachenanalyse](docs/screenshots/ai-analysis-modal.png)
+
+<details>
+<summary><strong>Weitere Ansichten der KI-Integration anzeigen (Log-Details-Schnellstart & Live-Modellauswahl)</strong></summary>
+
+### Direktstart aus jedem Logeintrag („✨ Mit KI analysieren“)
+In der Detailansicht jeder Meldung stehen Rohpaket, Quell-IP, Ressourcen-Messstand des Hosts sowie der direkte Absprung in die KI-Einzelanalyse bereit:
+
+![Log-Details mit 1-Klick-Button „Mit KI analysieren“](docs/screenshots/log-detail-ai-button.png)
+
+### KI-Einstellungen mit Live-Modell-Dropdown (OpenAI & Google Gemini)
+API-Schlüssel werden ausschließlich serverseitig gespeichert (`********`) und rufen auf Wunsch per Klick die aktuellen Text- und Reasoning-Modelle direkt vom Anbieter ab:
+
+![KI-Einstellungen mit Live-Modell-Dropdown für OpenAI und Gemini](docs/screenshots/ai-settings-models.png)
+
+</details>
+
+---
+
+## 🖥️ Oberfläche im Überblick
+
+### Echtzeit-Überblick & Systemereignisse (24 h)
+Alle aktiven Absender, Empfangsrate (`Logs/min`), deduplizierte kritische Meldungen sowie automatische Erkennung von **OOM-Kills, Dienst-Abstürzen und Neustarts** auf einen Blick:
+
+![Überblick-Dashboard mit KPIs, OOM-Erkennung und kritischen Meldungen](docs/screenshots/overview-dashboard.png)
+
+### Log-Explorer mit 24h-Verlaufsbalken, Bündelung & Team-Notizen
+Interaktives 24-Stunden-Histogramm (Stundenbalken per Klick filtern), automatische Bündelung identischer Meldungen auf der Seite, Status-/Stern-Markierungen mit gemeinsamen Notizen, Host-/Level-Ausschlüsse und gespeicherte Ansichten:
+
+![Log-Explorer mit 24h-Histogramm, gebündelten Meldungen und KI-Analyse-Toolbar](docs/screenshots/log-explorer.png)
+
+### Gerätestatus, 24h-Ressourcenverlauf & Proxmox-Sizing
+Übersicht aller überwachten Linux-Hosts, VMs und LXC-Container inklusive eingebetteter 24-Stunden-Sparklines für CPU, RAM und Dateisystem, automatischer **Platten-Füllstandsprognose** sowie **7-Tage-Proxmox-Sizing-Hinweisen** (Engpass- und Überprovisionierungs-Erkennung):
+
+![Gerätestatus mit 24h-Sparklines, Platten-Prognose und Proxmox-Sizing](docs/screenshots/device-fleet-status.png)
+
+---
 
 ## Installation auf Debian
 
@@ -128,7 +177,7 @@ curl -fsSL https://raw.githubusercontent.com/Schello805/rsyslog/main/scripts/ins
 ```
 
 Der Installer fragt Serveradresse, Schwellen und Dateisystempfade ab.
-Aktuelle CPU-, RAM- und Dateisystemwerte erscheinen im **Gerätestatus**. Der Monitor sendet etwa jede Minute einen Messstand; die App hält nur den letzten Wert je Quell-IP vor und markiert ihn nach drei Minuten als veraltet. Dafür bestehende Client-Monitore einmal mit obigem Installer aktualisieren. Ein Update der Webapp allein aktualisiert die Clients nicht. Ohne Monitor steht „Keine Messwerte“. Es werden keine Verlaufskurven gespeichert.
+Aktuelle CPU-, RAM- und Dateisystemwerte erscheinen im **Gerätestatus**. Der Monitor sendet etwa jede Minute einen Messstand; die App hält den aktuellen Wert je Quell-IP vor, markiert ihn nach drei Minuten ohne neues Sample als veraltet und verdichtet die Messwerte zusätzlich in einem kompakten 14-Tage-Stundenverlauf (24h-Sparklines, 7-Tage-Proxmox-Sizing-Hinweise und lineare Platten-Füllstandsprognose). Dafür bestehende Client-Monitore einmal mit obigem Installer aktualisieren. Ein Update der Webapp allein aktualisiert die Clients nicht. Ohne Monitor steht „Keine Messwerte“.
 
 Standard: CPU/RAM ab **90 % für 10 Minuten**, Speicherplatz ab **90 %** für `/`.
 Warnungen werden nach 30 Minuten wiederholt; bei Erholung gibt es eine Entwarnung.
@@ -297,19 +346,24 @@ Regeln aktivieren, bearbeiten oder entfernen und anschließend Einstellungen spe
 Es werden keine Paketstände aktiv abgefragt: Das Gerät muss den Update-Hinweis
 selbst per Syslog senden. Diese Funktion betrifft keine Updates von RSyslog Web.
 
-## Warnungen mit KI analysieren
+## Warnungen & Einzelmeldungen mit KI analysieren
 
 Unter **Einstellungen → KI-Analyse** kannst du OpenAI- und Gemini-API-Schlüssel
-hinterlegen. Modell-IDs sind vorbelegt und anpassbar. Ein Anbieter genügt. Schlüssel
-werden in der lokalen Datenbank gespeichert, beim Anzeigen nicht zurückgegeben;
-leere Eingaben behalten einen Schlüssel, die Löschoption entfernt ihn.
+hinterlegen. Sobald ein Schlüssel gespeichert oder eingegeben ist, lädt das Modell-Dropdown
+automatisch die aktuell beim Anbieter verfügbaren Text- und Reasoning-Modelle (`↻ Modelle aktualisieren`);
+über *„Eigene Modell-ID manuell eingeben …“* lassen sich auch beliebige eigene Modell-IDs nutzen.
+Ein Anbieter genügt. Schlüssel werden ausschließlich serverseitig in der lokalen Datenbank gespeichert
+und beim Anzeigen niemals an den Browser zurückgegeben; leere Eingaben behalten einen Schlüssel,
+die Löschoption entfernt ihn.
 
-Unter **Logs prüfen → Gefilterte Warnungen analysieren** zeigt die App eine
-Vorschau der höchstens 100 neuesten Warnungen und Fehler für die aktiven Filter
-und Host-Ausschlüsse. Erst **Vorschau senden & analysieren** übermittelt diese
-Daten an den gewählten Anbieter. Lange Texte und die Gesamtmenge werden begrenzt;
-INFO/NOTICE/DEBUG werden nicht analysiert. Gleiche Meldungen werden mit Häufigkeit und Zeitspanne zusammengefasst. Die Vorschau gilt zehn Minuten.
-Die Analyse zeigt die Wartezeit und wartet maximal 45 Sekunden auf den Anbieter.
+Du kannst die KI-Analyse auf zwei Wegen starten:
+
+1. **Einzelmeldung analysieren:** Klicke in den **Log-Details** einer beliebigen Meldung (oder im Zeilenmenü `•••`) auf **„✨ Mit KI analysieren“**. Die App ermittelt automatisch die 24-Stunden-Häufigkeit dieser Meldung auf dem betreffenden Host und bietet im Dialog oben einen Umschalter zwischen **„Nur diese Meldung“** und **„Alle Warnungen dieses Hosts (24 h)“**.
+2. **Gefilterte Warnungen analysieren:** Unter **Logs prüfen → ✨ Gefilterte Warnungen analysieren** zeigt die App eine Vorschau der höchstens 25, 50 oder 100 neuesten Warnungen und Fehler für die aktiven Filter sowie Level- und Host-Ausschlüsse (INFO/NOTICE/DEBUG werden im Sammelmodus übersprungen). Gleiche Meldungen werden mit Häufigkeit und Zeitspanne zusammengefasst.
+
+Erst **Vorschau senden & analysieren** übermittelt die angezeigte Auswahl an den gewählten Anbieter.
+Lange Texte und die Gesamtmenge werden begrenzt; die Vorschau gilt zehn Minuten.
+Die Analyse wartet maximal 60 Sekunden auf den Anbieter.
 
 Die Antwort erläutert Dringlichkeit, mögliche Ursachen, nächste Schritte und
 Prüfungen. Es werden keine Befehle ausgeführt. Analysevorschläge vor Anwendung
