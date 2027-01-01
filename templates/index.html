@@ -209,7 +209,7 @@
             <div class="grid sm:grid-cols-3 gap-3 mt-4">
                 <input id="device-search" type="search" aria-label="Geräte durchsuchen" placeholder="Gerät oder Host suchen …" oninput="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full">
                 <select id="device-status-filter" aria-label="Geräte nach Status filtern" onchange="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full"><option value="all">Alle Status</option><option value="offline">Nur offline</option><option value="online">Nur online</option><option value="syslog-active">Logs aktiv</option><option value="syslog-inactive">Keine aktuellen Logs</option><option value="updates">Updates offen / Neustart nötig</option><option value="service-issues">Dienste / Docker gestört</option><option value="sizing">Proxmox-Sizing / Platten-Prognose</option></select>
-                <select id="device-sort" aria-label="Geräte sortieren" onchange="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full"><option value="online-first" selected>Online & Aktive zuerst</option><option value="status">Offline zuerst</option><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="activity">Letzte Meldung: neueste zuerst</option><option value="errors">Fehler: meiste zuerst</option><option value="logs">Logs: meiste zuerst</option></select>
+                <select id="device-sort" aria-label="Geräte sortieren" onchange="renderDeviceTable()" class="border rounded-lg p-3 text-sm w-full"><option value="name" selected>Name A–Z</option><option value="name-desc">Name Z–A</option><option value="online-first">Online & Aktive zuerst</option><option value="status">Offline zuerst</option><option value="activity">Letzte Meldung: neueste zuerst</option><option value="errors">Fehler: meiste zuerst</option><option value="logs">Logs: meiste zuerst</option></select>
             </div>
             <details id="resource-setup" class="mt-3 border border-sky-200 rounded-xl p-3 text-sm bg-sky-50 space-y-3">
                 <summary class="cursor-pointer font-medium text-sky-800">Monitor auf allen Proxmox-LXCs/VMs oder einzelnem Linux-Client einrichten / aktualisieren</summary>
@@ -816,7 +816,7 @@
             document.querySelector('#host-exclusion-picker > summary')?.toggleAttribute('data-active', excludedHosts.size > 0);
             updateExclusionsSummary();
             const chips = document.getElementById('excluded-host-chips'); chips.replaceChildren();
-            excludedHosts.forEach(host => {
+            [...excludedHosts].sort((a, b) => hostLabel(a).localeCompare(hostLabel(b), 'de', {numeric:true, sensitivity:'base'}) || a.localeCompare(b, 'de', {numeric:true})).forEach(host => {
                 const button = document.createElement('button'); button.type = 'button';
                 button.className = 'exclusion-chip';
                 button.title = `Host ${hostLabel(host)} ist ausgeblendet – Klicken zum Einblenden`;
@@ -1675,9 +1675,25 @@
                 ? '1 neues unbekanntes Gerät wartet auf deine Entscheidung'
                 : `${pendingHosts.length} neue unbekannte Geräte warten auf deine Entscheidung`;
 
-            const sig = pendingHosts.map(p => p.host).join(',');
-            if (sig === lastPendingHostsSignature && list.childElementCount > 0) {
-                for (const item of pendingHosts) {
+            const compareKnownHosts = (a, b) => {
+                const nameA = (a.display_host || hostLabels[a.host] || a.host || '').trim();
+                const nameB = (b.display_host || hostLabels[b.host] || b.host || '').trim();
+                return nameA.localeCompare(nameB, 'de', { numeric: true, sensitivity: 'base' })
+                    || (a.host || '').localeCompare(b.host || '', 'de', { numeric: true, sensitivity: 'base' });
+            };
+            const comparePending = (a, b) => {
+                const nameA = (a.dns_name || a.reported_host || a.host || '').trim();
+                const nameB = (b.dns_name || b.reported_host || b.host || '').trim();
+                return nameA.localeCompare(nameB, 'de', { numeric: true, sensitivity: 'base' })
+                    || (a.host || '').localeCompare(b.host || '', 'de', { numeric: true, sensitivity: 'base' });
+            };
+            const sortedPending = [...pendingHosts].sort(comparePending);
+            const offlineKnown = knownHosts.filter(h => h.status === 'offline').sort(compareKnownHosts);
+            const otherKnown = knownHosts.filter(h => h.status !== 'offline').sort(compareKnownHosts);
+
+            const sig = sortedPending.map(p => p.host).join(',') + '|' + [...offlineKnown, ...otherKnown].map(h => `${h.host}:${h.display_host || ''}:${h.status || ''}`).join(',');
+            if ((sig === lastPendingHostsSignature || panel.contains(document.activeElement)) && list.childElementCount > 0) {
+                for (const item of sortedPending) {
                     const metaEl = panel.querySelector(`[data-pending-meta="${CSS.escape(item.host)}"]`);
                     if (metaEl) {
                         const lastStr = item.last_seen ? new Date(item.last_seen * 1000).toLocaleString('de-DE') : 'gerade eben';
@@ -1689,10 +1705,7 @@
             lastPendingHostsSignature = sig;
             list.replaceChildren();
 
-            const offlineKnown = knownHosts.filter(h => h.status === 'offline');
-            const otherKnown = knownHosts.filter(h => h.status !== 'offline');
-
-            pendingHosts.forEach((item, idx) => {
+            sortedPending.forEach((item, idx) => {
                 const safeIdx = `${idx}-${item.host.replace(/[^a-zA-Z0-9]/g, '-')}`;
                 const form = document.createElement('form');
                 form.method = 'POST';
@@ -1833,12 +1846,16 @@
             }
             summary.textContent = `Blockierte Quell-IPs (${rejectedHosts.length})`;
             list.replaceChildren();
-            for (const item of rejectedHosts) {
+            const sortedRejected = [...rejectedHosts].sort((a, b) =>
+                (a.reported_host || a.host || '').localeCompare(b.reported_host || b.host || '', 'de', { numeric: true, sensitivity: 'base' })
+                || (a.host || '').localeCompare(b.host || '', 'de', { numeric: true, sensitivity: 'base' })
+            );
+            for (const item of sortedRejected) {
                 const row = document.createElement('div');
                 row.className = 'flex flex-wrap items-center justify-between gap-2 bg-white border border-rose-200 rounded-lg px-3 py-2 text-xs';
                 const label = document.createElement('span');
                 label.className = 'font-medium text-slate-800';
-                label.textContent = item.reported_host ? `${item.host} (${item.reported_host})` : item.host;
+                label.textContent = item.reported_host ? `${item.reported_host} (${item.host})` : item.host;
                 const btn = document.createElement('button');
                 btn.type = 'button';
                 btn.className = 'text-sky-700 hover:underline font-medium';
@@ -2030,7 +2047,13 @@
             if (!panel || !list) return;
 
             const findings = [];
-            for (const h of allHosts) {
+            const sortedHosts = [...allHosts].sort((a, b) => {
+                const na = (a.display_host || hostLabels[a.host] || a.host || '').trim();
+                const nb = (b.display_host || hostLabels[b.host] || b.host || '').trim();
+                return na.localeCompare(nb, 'de', { numeric: true, sensitivity: 'base' })
+                    || (a.host || '').localeCompare(b.host || '', 'de', { numeric: true, sensitivity: 'base' });
+            });
+            for (const h of sortedHosts) {
                 const res = h.resources;
                 if (!res) continue;
                 const label = h.display_host && h.display_host !== h.host ? `${h.display_host} (${h.host})` : h.host;

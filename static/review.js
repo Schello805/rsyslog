@@ -45,7 +45,7 @@ const Review = (() => {
     }
     async function rules(body){
         try {
-            const list=await api('rules',body);
+            const list=[...(await api('rules',body))].sort((a,b)=>`${a.host} ${a.app} ${a.message}`.localeCompare(`${b.host} ${b.app} ${b.message}`,'de',{numeric:true,sensitivity:'base'}));
             $('quiet-list').replaceChildren();
             for(const rule of list){
                 const line=document.createElement('div');

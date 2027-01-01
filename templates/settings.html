@@ -590,9 +590,20 @@
         }
         async function loadRuleHosts() {
             try {
-                const response=await fetch('/api/filters');const data=await response.json();const list=document.getElementById('message-rule-hosts');
-                data.hosts.forEach(host=>{const option=document.createElement('option');option.value=host;option.label=data.host_labels?.[host]||host;list.append(option);});
-            } catch(error) {}
+                const response = await fetch('/api/filters');
+                const data = await response.json();
+                const list = document.getElementById('message-rule-hosts');
+                list.replaceChildren();
+                const labels = data.host_labels || {};
+                [...(data.hosts || [])]
+                    .sort((a, b) => (labels[a] || a).localeCompare(labels[b] || b, 'de', { numeric: true, sensitivity: 'base' }) || a.localeCompare(b, 'de', { numeric: true }))
+                    .forEach(host => {
+                        const option = document.createElement('option');
+                        option.value = host;
+                        option.label = labels[host] || host;
+                        list.append(option);
+                    });
+            } catch (error) {}
         }
 
         // Load Settings on Start
