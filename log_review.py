@@ -93,10 +93,36 @@ class Query(BaseModel):
 def query(q, count, stop):
     conn=db.get_db_connection()
     started=time.monotonic()
-    conn.set_progress_handler(lambda: int(stop.is_set()),3000)
+    steps = 0
+    def _progress():
+        nonlocal steps
+        if stop.is_set():
+            return 1
+        steps += 1
+        # Bound count=True to ~40ms of SQLite VM work; large result sets display as "10.000+" without locking worker threads.
+        if count and steps > 35:
+            return 1
+        return 0
+
+    conn.set_progress_handler(_progress,3000)
     try:
-        clauses,args=db._build_log_filter_conditions(level=q.level,host=q.host,app=q.app,search=q.search,
-            hours=q.hours,since=q.since,until=q.until,exclude_hosts=q.exclude_host,exclude_levels=q.exclude_level)
+        min_id, max_id, window_empty = db._resolve_receipt_id_bounds(conn, since=q.since, until=q.until, hours=q.hours)
+        if window_empty:
+            return {'total': 0} if count else {'logs': [], 'more': False}
+        use_id_bounds = (min_id is not None or max_id is not None) and db.get_total_logs_count_fast(conn) >= 500
+        clauses,args=db._build_log_filter_conditions(
+            level=q.level,host=q.host,app=q.app,search=q.search,
+            hours=None if use_id_bounds else q.hours,
+            since=None if use_id_bounds else q.since,
+            until=None if use_id_bounds else q.until,
+            exclude_hosts=q.exclude_host,exclude_levels=q.exclude_level,
+        )
+        if min_id is not None:
+            clauses.insert(0, 'id >= ?')
+            args.insert(0, min_id)
+        if max_id is not None:
+            clauses.insert(1 if min_id is not None else 0, 'id <= ?')
+            args.insert(1 if min_id is not None else 0, max_id)
         for col,items in [('host',q.hosts),('app',q.apps),('level',q.levels)]:
             if items:
                 clauses.append(col+' IN ('+','.join('?'*len(items))+')')
@@ -124,19 +150,38 @@ def query(q, count, stop):
             args.append(q.cursor)
         where=' WHERE '+' AND '.join(clauses) if clauses else ''
         if count:
-            return {'total':conn.execute('SELECT COUNT(*) FROM (SELECT 1 FROM logs'+where+' LIMIT 10001)',args).fetchone()[0]}
+            try:
+                total_val = conn.execute(
+                    'SELECT COUNT(*) FROM (SELECT 1 FROM logs' + where + ' ORDER BY id DESC LIMIT 10001)',
+                    args,
+                ).fetchone()[0]
+                return {'total': total_val}
+            except sqlite3.OperationalError:
+                if stop.is_set():
+                    raise
+                return {'total': 10001}
         order={'received':'id','timestamp':'COALESCE(julianday(timestamp),julianday(received_at))','host':'host COLLATE NOCASE',
                'app':'app COLLATE NOCASE','message':'message COLLATE NOCASE','level':"CASE level WHEN 'DEBUG' THEN 0 WHEN 'INFO' THEN 1 WHEN 'NOTICE' THEN 2 WHEN 'WARN' THEN 3 WHEN 'WARNING' THEN 3 WHEN 'ERROR' THEN 4 WHEN 'CRITICAL' THEN 5 WHEN 'ALERT' THEN 6 ELSE 7 END"}[q.sort_by]
         offset=0 if q.cursor is not None else (q.page-1)*q.per_page
         rows=conn.execute('SELECT * FROM logs'+where+f' ORDER BY {order} {direction},id {direction} LIMIT ? OFFSET ?', [*args,q.per_page+1,offset]).fetchall()
+        page_rows = rows[:q.per_page]
+        if not page_rows:
+            return {'logs': [], 'more': False}
         names=db.get_host_aliases()
+        row_ids = [r['id'] for r in page_rows]
+        ph = ','.join('?' for _ in row_ids)
+        annotations = {
+            ar['log_id']: {'state': ar['state'], 'starred': ar['starred'], 'note': ar['note']}
+            for ar in conn.execute(f'SELECT log_id,state,starred,note FROM log_review WHERE log_id IN ({ph})', row_ids)
+        }
         logs=[]
-        for r in rows[:q.per_page]:
+        for r in page_rows:
             item=dict(r)
             try: item['metadata']=json.loads(item.get('metadata') or '{}')
             except ValueError: item['metadata']={}
             item['display_host']=names.get(r['host'],r['host'])
-            item.update(dict(conn.execute('SELECT state,starred,note FROM log_review WHERE log_id=?',(r['id'],)).fetchone() or {}))
+            if r['id'] in annotations:
+                item.update(annotations[r['id']])
             logs.append(item)
         return {'logs':logs,'more':len(rows)>q.per_page}
     finally:

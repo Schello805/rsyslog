@@ -20,9 +20,19 @@ RECEIPT_SQL = "julianday(COALESCE(NULLIF(received_at,''),timestamp))"
 
 def get_db_connection() -> sqlite3.Connection:
     """Returns a thread-local SQLite connection with dictionary row access."""
-    if not hasattr(_local, "connection") or _local.connection is None:
+    target_path = str(config.DATABASE_PATH)
+    if (
+        not hasattr(_local, "connection")
+        or _local.connection is None
+        or getattr(_local, "db_path", None) != target_path
+    ):
+        if getattr(_local, "connection", None) is not None:
+            try:
+                _local.connection.close()
+            except Exception:
+                pass
         conn = sqlite3.connect(
-            config.DATABASE_PATH,
+            target_path,
             check_same_thread=False,
             timeout=30.0,
         )
@@ -34,6 +44,7 @@ def get_db_connection() -> sqlite3.Connection:
         conn.execute("PRAGMA temp_store=MEMORY;")
         conn.execute("PRAGMA foreign_keys=ON;")
         _local.connection = conn
+        _local.db_path = target_path
     return _local.connection
 
 

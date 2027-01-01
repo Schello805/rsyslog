@@ -195,6 +195,36 @@ class AIAnalysisTests(unittest.TestCase):
             self.assertEqual(missing.json()['count'], 0)
         self.run_api(check)
 
+    def test_single_log_preview_is_fast_on_noisy_host_with_unique_messages(self):
+        from datetime import datetime, timezone
+        conn = database.get_db_connection()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        database.set_host_alias('192.168.1.75', 'NVR-onvifscanner.schello')
+        # Insert 50,000 unique messages for the same noisy host/app/level
+        rows = [
+            (now_iso, '192.168.1.75', 'onvifscanner-start', 'ERROR', 'daemon', f'2027-01-01 21:41:{i:05d} ERR Dropped frames ({i})', None, '{"source_ip":"192.168.1.75"}', now_iso)
+            for i in range(50000)
+        ]
+        with conn:
+            conn.executemany(
+                'INSERT INTO logs(timestamp,host,app,level,facility,message,raw,metadata,received_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                rows,
+            )
+        target_id = conn.execute('SELECT MAX(id) FROM logs').fetchone()[0] - 5000
+
+        async def check(client):
+            t0 = time.perf_counter()
+            res = await client.post('/api/ai/preview', json={'log_id': target_id})
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertIsNotNone(data['token'])
+            self.assertEqual(data['count'], 1)
+            self.assertIn('NVR-onvifscanner.schello (192.168.1.75)', data['preview'])
+            self.assertLess(elapsed_ms, 200.0, f'Single-log preview took too long: {elapsed_ms:.1f} ms')
+
+        self.run_api(check)
+
     def test_provider_payloads_and_plain_text_result(self):
         async def check(client):
             ai._snapshots['test'] = {'created': time.monotonic(), 'payload': 'preview-data', 'count': 1}

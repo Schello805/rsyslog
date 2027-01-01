@@ -182,9 +182,11 @@
     window.addEventListener('focus', refreshSetupLink);
     window.addEventListener('pageshow', event => { if (event.persisted) refreshSetupLink(); });
     let token = null, loading = false, hasCachedAnalysis = false, manualPrompt = '', previewRequest = 0;
+    let previewController = null;
     let modalContext = null; // { log, mode: 'single' | 'host24h' } when opened from Log-Details modal
     const dialog = byId('ai-dialog');
     byId('ai-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => { if (previewController) { previewController.abort(); previewController = null; } });
     function syncScopeUi() {
         const scopeBar = byId('ai-modal-scope-bar');
         const limitWrap = byId('ai-sample-limit-wrap');
@@ -240,6 +242,11 @@
     async function loadPreview() {
         if (loading) return;
         const request = ++previewRequest;
+        if (previewController) previewController.abort();
+        const controller = new AbortController();
+        previewController = controller;
+        let timedOut = false;
+        const previewTimer = setTimeout(() => { timedOut = true; controller.abort(); }, 20000);
         syncScopeUi();
         token = null; hasCachedAnalysis = false; manualPrompt = '';
         byId('ai-copy').disabled = true; byId('ai-copy-status').textContent = '';
@@ -283,7 +290,7 @@
                 if (typeof excludedLevels !== 'undefined') body.exclude_levels = Array.from(excludedLevels);
                 body.limit = Number(byId('ai-sample-limit').value);
             }
-            const [preview, settings] = await Promise.all([api('preview', body), api('settings')]);
+            const [preview, settings] = await Promise.all([api('preview', body, controller.signal), api('settings', undefined, controller.signal)]);
             if (request !== previewRequest) return;
             updateSetupLink(settings);
             manualPrompt = preview.manual_prompt || '';
@@ -314,7 +321,16 @@
             else byId('ai-result-status').textContent = 'Bitte zuerst unter Einstellungen → KI-Analyse einen API-Schlüssel und eine Modell-ID speichern.';
             byId('ai-send').disabled = !token || !available;
             if (token && available) await loadCached();
-        } catch (error) {if (request === previewRequest) byId('ai-summary').textContent = error.message;}
+        } catch (error) {
+            if (request !== previewRequest) return;
+            if (error && error.name === 'AbortError' && !timedOut) return;
+            byId('ai-summary').textContent = timedOut
+                ? 'Zeitüberschreitung beim Laden der Vorschau. Bitte Umfang wechseln oder Dialog erneut öffnen.'
+                : error.message;
+        } finally {
+            clearTimeout(previewTimer);
+            if (previewController === controller) previewController = null;
+        }
     }
     byId('ai-clear-level').addEventListener('click', () => {
         byId('filter-level').value = 'ALL';

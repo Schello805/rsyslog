@@ -1,5 +1,6 @@
 """Explicit, bounded log analysis; provider credentials are never returned to the browser."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import re
@@ -26,6 +27,8 @@ router = APIRouter(prefix='/api/ai')
 _snapshots = {}
 _models_cache = {}
 _busy = asyncio.Lock()
+# Dedicated executor prevents AI previews from queuing behind long log-table or maintenance scans.
+_preview_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ai-preview')
 ANALYSIS_TIMEOUT_SECONDS = 60
 DEFAULT_MODELS = {'openai': 'gpt-5.6-terra', 'gemini': 'gemini-3.8-flash'}
 INSTRUCTIONS = '''Du hilfst bei der Diagnose von Syslog-Warnungen. Antworte auf Deutsch als Klartext.
@@ -101,6 +104,32 @@ class Filters(BaseModel):
     limit: Literal[25,50,100] = 100
 
 
+def _resolve_single_host_alias(conn: sqlite3.Connection, raw_host: str) -> str:
+    if not raw_host:
+        return raw_host
+    row = conn.execute('SELECT name FROM host_aliases WHERE host = ?', (raw_host,)).fetchone()
+    if row and row['name']:
+        return str(row['name'])
+    try:
+        configured = json.loads(get_setting('syslog_source_names', '{}'))
+        if isinstance(configured, dict):
+            cname = configured.get(raw_host)
+            if isinstance(cname, str) and cname.strip():
+                return cname.strip()
+    except (ValueError, TypeError):
+        pass
+    drow = conn.execute('SELECT name FROM source_dns WHERE ip = ?', (raw_host,)).fetchone()
+    if drow and drow['name']:
+        return str(drow['name'])
+    arow = conn.execute(
+        "SELECT reported_host FROM host_approvals WHERE host = ? AND status = 'approved' AND reported_host <> ''",
+        (raw_host,),
+    ).fetchone()
+    if arow and arow['reported_host']:
+        return str(arow['reported_host'])
+    return raw_host
+
+
 def _load_single_log_entries(log_id: int) -> tuple[list[dict], int]:
     conn = get_db_connection()
     row = conn.execute(
@@ -110,9 +139,8 @@ def _load_single_log_entries(log_id: int) -> tuple[list[dict], int]:
     ).fetchone()
     if row is None:
         return [], 0
-    aliases = get_host_aliases()
     raw_host = str(row['host'] or '')
-    alias = aliases.get(raw_host, raw_host)
+    alias = _resolve_single_host_alias(conn, raw_host)
     host_display = f"{alias} ({raw_host})" if alias and alias != raw_host else raw_host
 
     occ_count = 1
@@ -120,21 +148,50 @@ def _load_single_log_entries(log_id: int) -> tuple[list[dict], int]:
     newest_ts = oldest_ts
     min_id, _, is_empty = _resolve_receipt_id_bounds(conn, hours=24)
     if not is_empty and min_id is not None:
-        stat = conn.execute(
-            """
-            SELECT COUNT(*), MIN(timestamp), MAX(timestamp)
-            FROM (
-                SELECT timestamp FROM logs
-                WHERE host = ? AND id >= ? AND app = ? AND level = ? AND message = ?
-                LIMIT 500
-            )
-            """,
-            (raw_host, min_id, row['app'], row['level'], row['message']),
-        ).fetchone()
-        if stat and stat[0]:
-            occ_count = max(1, int(stat[0]))
-            oldest_ts = str(stat[1] or oldest_ts)
-            newest_ts = str(stat[2] or newest_ts)
+        # 100% covering-index candidate lookup capped to the 200 newest (host, app, level) rows
+        # plus a strict VM step budget so noisy hosts with unique per-second timestamps never scan 24h of heap pages.
+        candidate_ids: list[int] = []
+        steps = 0
+
+        def _guard() -> int:
+            nonlocal steps
+            steps += 1
+            return 1 if steps > 6 else 0
+
+        conn.set_progress_handler(_guard, 4000)
+        try:
+            candidate_ids = [
+                int(r[0])
+                for r in conn.execute(
+                    """
+                    SELECT h.id
+                    FROM logs AS h INDEXED BY idx_logs_host
+                    WHERE h.host = ? AND h.id >= ?
+                      AND EXISTS (SELECT 1 FROM logs AS a INDEXED BY idx_logs_app WHERE a.app = ? AND a.id = h.id)
+                      AND EXISTS (SELECT 1 FROM logs AS l INDEXED BY idx_logs_level WHERE l.level = ? AND l.id = h.id)
+                    ORDER BY h.id DESC
+                    LIMIT 200
+                    """,
+                    (raw_host, min_id, row['app'], row['level']),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            candidate_ids = []
+        finally:
+            conn.set_progress_handler(None, 0)
+
+        if log_id >= min_id and log_id not in candidate_ids:
+            candidate_ids.append(log_id)
+        if candidate_ids:
+            placeholders = ','.join('?' for _ in candidate_ids)
+            stat = conn.execute(
+                f"SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM logs WHERE id IN ({placeholders}) AND message = ?",
+                (*candidate_ids, row['message']),
+            ).fetchone()
+            if stat and stat[0]:
+                occ_count = max(1, int(stat[0]))
+                oldest_ts = str(stat[1] or oldest_ts)
+                newest_ts = str(stat[2] or newest_ts)
 
     entry = {
         'timestamp': redact(newest_ts[:2000]),
@@ -164,15 +221,21 @@ async def preview(body: Filters, request: Request):
     for token in list(_snapshots):
         if now - _snapshots[token]['created'] > 600:
             del _snapshots[token]
+    loop = asyncio.get_running_loop()
     if body.log_id is not None:
-        entries, total = await asyncio.to_thread(_load_single_log_entries, body.log_id)
+        entries, total = await loop.run_in_executor(_preview_executor, _load_single_log_entries, body.log_id)
         if not entries:
             return {'token': None, 'count': 0, 'total': 0, 'preview': 'Die ausgewählte Meldung wurde nicht gefunden.'}
     else:
-        rows, total = await asyncio.to_thread(get_logs, per_page=body.limit, level=body.level, host=body.host, app=body.app,
-            search=body.search, hours=body.hours, since=body.since, until=body.until,
-            exclude_hosts=body.exclude_hosts, exclude_levels=body.exclude_levels,
-            sort_by='received', sort_order='desc', warning_only=True)
+        rows, total = await loop.run_in_executor(
+            _preview_executor,
+            lambda: get_logs(
+                per_page=body.limit, level=body.level, host=body.host, app=body.app,
+                search=body.search, hours=body.hours, since=body.since, until=body.until,
+                exclude_hosts=body.exclude_hosts, exclude_levels=body.exclude_levels,
+                sort_by='received', sort_order='desc', warning_only=True,
+            ),
+        )
         grouped = {}
         for row in rows:
             entry = {key: redact(str(row.get(key, ''))[:2000]) for key in ('timestamp', 'host', 'app', 'level', 'message')}
