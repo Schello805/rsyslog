@@ -80,7 +80,7 @@
         statusEl.textContent = '';
         syncState();
         dialog.showModal();
-        submit.focus();
+        submit.focus?.();
     };
 
     clientDetails?.addEventListener('toggle', async () => {
@@ -114,24 +114,33 @@
         busy = true;
         syncState();
         byId('remove-host-status').textContent = targets.length === 1 ? 'Gerät wird gelöscht …' : `${targets.length} Geräte werden gelöscht …`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 25000);
         try {
             const hostIps = targets.map(h => h.host);
             const data = await parseJson(await fetch('/api/hosts/remove-batch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-RSyslog-Action': 'remove-host' },
                 body: JSON.stringify({ hosts: hostIps }),
+                signal: controller.signal,
             }));
+            busy = false;
+            syncState();
+            dialog.close();
             window.dispatchEvent(new CustomEvent('rsyslog-host-removed', {
                 detail: {
                     host: hostIps[0],
                     hosts: data.hosts || hostIps,
                     deleted_logs: data.deleted_logs || 0,
+                    background_cleanup: Boolean(data.background_cleanup),
                 },
             }));
-            dialog.close();
         } catch (error) {
-            byId('remove-host-status').textContent = error.message;
+            byId('remove-host-status').textContent = error?.name === 'AbortError'
+                ? 'Zeitüberschreitung beim Löschen. Bitte Verbindung prüfen und erneut versuchen.'
+                : error.message;
         } finally {
+            clearTimeout(timer);
             busy = false;
             syncState();
         }

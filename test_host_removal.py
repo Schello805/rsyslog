@@ -350,5 +350,49 @@ class HostRemovalTests(unittest.TestCase):
                 self.assertEqual(database.get_dashboard_summary()['unassigned_hosts'], [])
         asyncio.run(check())
 
+    def test_large_host_removal_returns_instantly_hides_device_and_purges_logs_in_background(self):
+        import time as _time
+        conn = database.get_db_connection()
+        now_iso = '2027-01-02T12:00:00+00:00'
+        rows = [
+            (now_iso, '192.0.2.10', 'nginx', 'INFO', 'daemon', f'access-{i}', None, '{"source_ip":"192.0.2.10"}', now_iso)
+            for i in range(12000)
+        ]
+        with conn:
+            conn.executemany(
+                'INSERT INTO logs(timestamp,host,app,level,facility,message,raw,metadata,received_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                rows,
+            )
+        database.rebuild_log_counters(conn)
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test') as client:
+                t0 = _time.perf_counter()
+                res = await client.post(
+                    '/api/hosts/remove-batch',
+                    json={'hosts': ['192.0.2.10']},
+                    headers={'X-RSyslog-Action': 'remove-host'},
+                )
+                elapsed_ms = (_time.perf_counter() - t0) * 1000
+                self.assertEqual(res.status_code, 200)
+                body = res.json()
+                self.assertTrue(body['background_cleanup'])
+                self.assertEqual(body['deleted_logs'], 12001)
+                self.assertLess(elapsed_ms, 250.0, f'Host removal HTTP response took too long: {elapsed_ms:.1f} ms')
+
+                # Device must IMMEDIATELY vanish from dashboard and filter options before background purge finishes
+                dash_hosts = {h['host'] for h in database.get_dashboard_summary()['hosts']}
+                self.assertNotIn('192.0.2.10', dash_hosts)
+                self.assertNotIn('192.0.2.10', database.get_filter_options()['hosts'])
+
+            deadline = _time.time() + 10.0
+            while hosts.get_active_deletions() and _time.time() < deadline:
+                _time.sleep(0.05)
+            self.assertEqual(hosts.get_active_deletions(), {})
+            self.assertEqual(database.get_logs(host='192.0.2.10')[1], 0)
+            self.assertEqual(database.get_logs(host='192.0.2.1')[1], 1)
+
+        asyncio.run(check())
+
 
 if __name__ == '__main__':unittest.main()

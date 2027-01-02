@@ -1713,14 +1713,25 @@ def is_unassigned_syslog_host(host):
     return bool(re.fullmatch(r'[A-Za-z_][\w.-]*(?:\[\d+\])?:', host))
 
 
+def _is_purging_without_new_logs(conn: sqlite3.Connection, host: str, active_del: Dict[str, int]) -> bool:
+    cutoff = active_del.get(host)
+    if cutoff is None:
+        return False
+    row = conn.execute('SELECT MAX(id) FROM logs INDEXED BY idx_logs_host WHERE host=?', (host,)).fetchone()
+    max_id = int(row[0] or 0) if row and row[0] is not None else 0
+    return max_id <= cutoff
+
+
 def get_filter_options() -> Dict[str, Any]:
     """Returns distinct hosts and applications for UI dropdown filters using fast Index Skip Scan."""
     conn = get_db_connection()
+    from host_management import get_active_deletions
+    active_del = get_active_deletions()
 
-    hosts_list = get_distinct_hosts(conn)
+    hosts_list = [h for h in get_distinct_hosts(conn) if not _is_purging_without_new_logs(conn, h, active_del)]
     seen_hosts = set(hosts_list)
     for row in conn.execute("SELECT host FROM host_approvals WHERE status='approved' ORDER BY host ASC"):
-        if row['host'] and row['host'] not in seen_hosts:
+        if row['host'] and row['host'] not in seen_hosts and not _is_purging_without_new_logs(conn, row['host'], active_del):
             seen_hosts.add(row['host'])
             hosts_list.append(row['host'])
     hosts = hosts_list
@@ -1850,6 +1861,11 @@ def get_dashboard_summary():
                 )
             if c > 0:
                 host_items.append((h, c))
+
+    from host_management import get_active_deletions
+    active_del = get_active_deletions()
+    if active_del:
+        host_items = [(h, c) for h, c in host_items if not _is_purging_without_new_logs(conn, h, active_del)]
 
     errors_by_host = {}
     if min_recent_id is not None:

@@ -1,5 +1,6 @@
 """Explicit per-IP removal; never executes commands on a remote client."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import re
@@ -17,11 +18,73 @@ router = APIRouter(prefix='/api/hosts')
 logger = logging.getLogger('rsyslog.hosts')
 _migration_lock = threading.Lock()
 _active_migrations: Dict[str, dict] = {}
+_active_deletions: Dict[str, int] = {}
+# Dedicated executor prevents device removal/approval from queuing behind long table scans or maintenance.
+_host_ops_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='host-ops')
 
 
 def get_active_migrations() -> List[dict]:
     with _migration_lock:
         return [dict(item) for item in _active_migrations.values()]
+
+
+def get_active_deletions() -> Dict[str, int]:
+    """Returns {host: cutoff_max_log_id} for hosts whose historical logs are currently being purged in background."""
+    with _migration_lock:
+        return dict(_active_deletions)
+
+
+def _run_background_log_deletion(db_path_str: str, host_cutoffs: Dict[str, int]) -> None:
+    import time
+    try:
+        if str(config.DATABASE_PATH) != db_path_str:
+            return
+        conn = database.get_db_connection()
+        for host, cutoff_id in host_cutoffs.items():
+            chunks = 0
+            while True:
+                if str(config.DATABASE_PATH) != db_path_str:
+                    return
+                with conn:
+                    deleted = conn.execute(
+                        'DELETE FROM logs WHERE id IN ('
+                        'SELECT id FROM logs INDEXED BY idx_logs_host WHERE host=? AND id <= ? ORDER BY id DESC LIMIT 4000'
+                        ')',
+                        (host, cutoff_id),
+                    ).rowcount
+                chunks += 1
+                if deleted < 4000:
+                    break
+                time.sleep(0.02)
+            # Reconcile log_counters in case new logs (id > cutoff_id) arrived for this host while purging old ones
+            with conn:
+                conn.execute('DELETE FROM log_counters WHERE host=?', (host,))
+                for r in conn.execute(
+                    "SELECT CASE WHEN app='host-monitor' THEN 1 ELSE 0 END AS is_mon, COUNT(*) AS n "
+                    "FROM logs WHERE host=? AND id > ? GROUP BY is_mon",
+                    (host, cutoff_id),
+                ):
+                    if int(r['n']) > 0:
+                        conn.execute(
+                            'INSERT INTO log_counters(host, is_monitor, cnt) VALUES(?, ?, ?)',
+                            (host, int(r['is_mon']), int(r['n'])),
+                        )
+            with _migration_lock:
+                _active_deletions.pop(host, None)
+            from metrics_cache import invalidate
+            invalidate()
+    except Exception:
+        logger.exception('Background log deletion failed for %s', list(host_cutoffs))
+    finally:
+        with _migration_lock:
+            for h in host_cutoffs:
+                _active_deletions.pop(h, None)
+        try:
+            from metrics_cache import invalidate
+            invalidate()
+        except Exception:
+            pass
+        database.close_db_connection()
 
 
 def _run_background_log_migration(db_path_str: str, old_host: str, new_host: str, total_estimate: int) -> None:
@@ -87,11 +150,19 @@ def uninstall_command(server):
             '| $RSYSLOG_SUDO bash -s -- ' + options)
 
 
+def _fast_host_log_count(conn, host: str) -> int:
+    if database.get_setting('migration_log_counters_v1') == 'done':
+        row = conn.execute('SELECT COALESCE(SUM(cnt), 0) FROM log_counters WHERE host=?', (host,)).fetchone()
+        return int(row[0] or 0) if row else 0
+    return int(conn.execute('SELECT COUNT(*) FROM logs INDEXED BY idx_logs_host WHERE host=?', (host,)).fetchone()[0])
+
+
 def removal_info(host, server):
     conn = database.get_db_connection()
     rules = database.get_all_settings().get('alert_rules',[])
-    return {'host':host,'display_host':database.get_host_aliases().get(host,host),
-            'logs':conn.execute('SELECT COUNT(*) FROM logs WHERE host=?',(host,)).fetchone()[0],
+    from ai_analysis import _resolve_single_host_alias
+    return {'host':host,'display_host':_resolve_single_host_alias(conn, host),
+            'logs':_fast_host_log_count(conn, host),
             'incidents':conn.execute('SELECT COUNT(*) FROM incidents WHERE host=?',(host,)).fetchone()[0],
             'host_rules':sum(rule.get('host')==host for rule in rules),
             'ai_cache':conn.execute('SELECT COUNT(*) FROM analysis_cache').fetchone()[0],
@@ -101,7 +172,8 @@ def removal_info(host, server):
 @router.get('/removal')
 async def preview(request: Request, host: str = Query(...,max_length=255)):
     host = address(host)
-    return await asyncio.to_thread(removal_info,host,request.url.hostname or '')
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_host_ops_executor, removal_info, host, request.url.hostname or '')
 
 
 class Removal(BaseModel):
@@ -113,9 +185,9 @@ class BatchRemoval(BaseModel):
     hosts: List[str] = Field(..., min_length=1, max_length=500)
 
 
-def remove_hosts(host_list: List[str]) -> int:
+def _remove_hosts_detailed(host_list: List[str]) -> tuple[int, bool]:
     if not host_list:
-        return 0
+        return 0, False
     unique_hosts = list(dict.fromkeys(host_list))
     placeholders = ','.join('?' for _ in unique_hosts)
     conn = database.get_db_connection()
@@ -123,43 +195,103 @@ def remove_hosts(host_list: List[str]) -> int:
     rules_row = conn.execute("SELECT value FROM settings WHERE key='alert_rules'").fetchone()
     parsed_rules = json.loads(rules_row['value']) if rules_row else None
 
-    total_to_delete = conn.execute(f'SELECT COUNT(*) FROM logs WHERE host IN ({placeholders})', unique_hosts).fetchone()[0]
-    deleted_logs = 0
     host_set = set(unique_hosts)
+    max_row = conn.execute('SELECT COALESCE(MAX(id), 0) FROM logs').fetchone()
+    cutoff_max_id = int(max_row[0] or 0) if max_row else 0
 
-    if total_to_delete > 25000:
-        while True:
-            with conn:
-                chunk = conn.execute(
-                    f'DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE host IN ({placeholders}) LIMIT 10000)',
-                    unique_hosts,
-                ).rowcount
-            deleted_logs += chunk
-            if chunk < 10000:
-                break
+    counts_by_host: Dict[str, int] = {}
+    if database.get_setting('migration_log_counters_v1') == 'done':
+        for r in conn.execute(
+            f'SELECT host, COALESCE(SUM(cnt), 0) AS n FROM log_counters WHERE host IN ({placeholders}) GROUP BY host',
+            unique_hosts,
+        ):
+            counts_by_host[r['host']] = int(r['n'] or 0)
+        for h in unique_hosts:
+            if counts_by_host.get(h, 0) == 0:
+                # Double-check via fast bounded covering probe in case uncounted rows exist
+                probe = conn.execute(
+                    'SELECT COUNT(*) FROM (SELECT 1 FROM logs INDEXED BY idx_logs_host WHERE host=? LIMIT 5001)',
+                    (h,),
+                ).fetchone()[0]
+                if probe:
+                    counts_by_host[h] = int(probe)
+    else:
+        for h in unique_hosts:
+            counts_by_host[h] = int(
+                conn.execute(
+                    'SELECT COUNT(*) FROM (SELECT 1 FROM logs INDEXED BY idx_logs_host WHERE host=? LIMIT 5001)',
+                    (h,),
+                ).fetchone()[0]
+            )
 
-    with conn:
-        deleted_logs += conn.execute(f'DELETE FROM logs WHERE host IN ({placeholders})', unique_hosts).rowcount
-        for table in ('monitored_hosts', 'host_aliases', 'incidents', 'rule_notifications', 'resource_samples', 'resource_history', 'host_approvals'):
-            conn.execute(f'DELETE FROM {table} WHERE host IN ({placeholders})', unique_hosts)
-        conn.execute(f'DELETE FROM log_quiet WHERE host IN ({placeholders})', unique_hosts)
-        conn.execute(f'DELETE FROM source_dns WHERE ip IN ({placeholders})', unique_hosts)
-        conn.execute('DELETE FROM analysis_cache')
-        if parsed_rules is not None:
-            filtered_rules = [rule for rule in parsed_rules if rule.get('host') not in host_set]
-            conn.execute("UPDATE settings SET value=? WHERE key='alert_rules'", (json.dumps(filtered_rules, ensure_ascii=False),))
-        names_row = conn.execute("SELECT value FROM settings WHERE key='syslog_source_names'").fetchone()
-        if names_row:
-            try:
-                names = json.loads(names_row['value'])
-                if isinstance(names, dict) and (host_set & names.keys()):
-                    for h in unique_hosts:
-                        names.pop(h, None)
-                    conn.execute("UPDATE settings SET value=? WHERE key='syslog_source_names'", (json.dumps(names),))
-            except (ValueError, TypeError):
-                pass
+    total_est = sum(counts_by_host.values())
+    if total_est <= 5000:
+        inline_hosts = unique_hosts
+        bg_hosts: List[str] = []
+    else:
+        inline_hosts = [h for h in unique_hosts if counts_by_host.get(h, 0) <= 500]
+        bg_hosts = [h for h in unique_hosts if counts_by_host.get(h, 0) > 500]
+
+    deleted_logs = 0
+    bg_cutoffs = {h: cutoff_max_id for h in bg_hosts}
+    if bg_cutoffs:
+        with _migration_lock:
+            _active_deletions.update(bg_cutoffs)
+
+    try:
+        with conn:
+            if inline_hosts:
+                in_ph = ','.join('?' for _ in inline_hosts)
+                deleted_logs += conn.execute(f'DELETE FROM logs WHERE host IN ({in_ph})', inline_hosts).rowcount
+            if bg_hosts:
+                bg_ph = ','.join('?' for _ in bg_hosts)
+                # Drop log_counters immediately so the host vanishes from UI & trg_logs_cnt_del becomes a 0-write no-op
+                conn.execute(f'DELETE FROM log_counters WHERE host IN ({bg_ph})', bg_hosts)
+                deleted_logs += sum(counts_by_host.get(h, 0) for h in bg_hosts)
+            for table in ('monitored_hosts', 'host_aliases', 'incidents', 'rule_notifications', 'resource_samples', 'resource_history', 'host_approvals'):
+                conn.execute(f'DELETE FROM {table} WHERE host IN ({placeholders})', unique_hosts)
+            conn.execute(f'DELETE FROM log_quiet WHERE host IN ({placeholders})', unique_hosts)
+            conn.execute(f'DELETE FROM source_dns WHERE ip IN ({placeholders})', unique_hosts)
+            conn.execute('DELETE FROM analysis_cache')
+            if parsed_rules is not None:
+                filtered_rules = [rule for rule in parsed_rules if rule.get('host') not in host_set]
+                conn.execute("UPDATE settings SET value=? WHERE key='alert_rules'", (json.dumps(filtered_rules, ensure_ascii=False),))
+            names_row = conn.execute("SELECT value FROM settings WHERE key='syslog_source_names'").fetchone()
+            if names_row:
+                try:
+                    names = json.loads(names_row['value'])
+                    if isinstance(names, dict) and (host_set & names.keys()):
+                        for h in unique_hosts:
+                            names.pop(h, None)
+                        conn.execute("UPDATE settings SET value=? WHERE key='syslog_source_names'", (json.dumps(names),))
+                except (ValueError, TypeError):
+                    pass
+    except Exception:
+        if bg_cutoffs:
+            with _migration_lock:
+                for h in bg_cutoffs:
+                    _active_deletions.pop(h, None)
+        raise
+
+    for h in unique_hosts:
+        database._host_latest_cache.pop((str(config.DATABASE_PATH), h), None)
+        database._reported_name_cache.pop((str(config.DATABASE_PATH), h), None)
     database.invalidate_settings_cache()
     database.invalidate_approval_cache()
+
+    if bg_cutoffs:
+        threading.Thread(
+            target=_run_background_log_deletion,
+            args=(str(config.DATABASE_PATH), bg_cutoffs),
+            name=f"log-delete-{bg_hosts[0]}",
+            daemon=True,
+        ).start()
+
+    return deleted_logs, bool(bg_cutoffs)
+
+
+def remove_hosts(host_list: List[str]) -> int:
+    deleted_logs, _ = _remove_hosts_detailed(host_list)
     return deleted_logs
 
 
@@ -189,11 +321,12 @@ async def remove(body: Removal, request: Request):
     from ai_analysis import _busy, _snapshots
     if _busy.locked():
         raise HTTPException(409,'Eine KI-Analyse läuft noch. Bitte danach erneut entfernen.')
+    loop = asyncio.get_running_loop()
     async with _busy:
-        count = await asyncio.to_thread(remove_host,host)
+        count, bg = await loop.run_in_executor(_host_ops_executor, _remove_hosts_detailed, [host])
         _snapshots.clear()
     _forget_removed_hosts([host])
-    return {'success':True,'host':host,'deleted_logs':count}
+    return {'success':True,'host':host,'deleted_logs':count,'background_cleanup':bg}
 
 
 @router.post('/remove-batch')
@@ -206,8 +339,9 @@ async def remove_batch(body: BatchRemoval, request: Request):
     from ai_analysis import _busy, _snapshots
     if _busy.locked():
         raise HTTPException(409, 'Eine KI-Analyse läuft noch. Bitte danach erneut entfernen.')
+    loop = asyncio.get_running_loop()
     async with _busy:
-        deleted_logs = await asyncio.to_thread(remove_hosts, cleaned_hosts)
+        deleted_logs, bg = await loop.run_in_executor(_host_ops_executor, _remove_hosts_detailed, cleaned_hosts)
         _snapshots.clear()
     _forget_removed_hosts(cleaned_hosts)
     return {
@@ -215,6 +349,7 @@ async def remove_batch(body: BatchRemoval, request: Request):
         'removed_count': len(cleaned_hosts),
         'hosts': cleaned_hosts,
         'deleted_logs': deleted_logs,
+        'background_cleanup': bg,
     }
 
 
@@ -236,8 +371,9 @@ async def remove_unassigned_batch(body: BatchRemoval, request: Request):
     from ai_analysis import _busy, _snapshots
     if _busy.locked():
         raise HTTPException(409, 'Eine KI-Analyse läuft noch. Bitte danach erneut löschen.')
+    loop = asyncio.get_running_loop()
     async with _busy:
-        deleted_logs = await asyncio.to_thread(remove_hosts, cleaned)
+        deleted_logs, bg = await loop.run_in_executor(_host_ops_executor, _remove_hosts_detailed, cleaned)
         _snapshots.clear()
     _forget_removed_hosts(cleaned)
     return {
@@ -245,6 +381,7 @@ async def remove_unassigned_batch(body: BatchRemoval, request: Request):
         'removed_count': len(cleaned),
         'hosts': cleaned,
         'deleted_logs': deleted_logs,
+        'background_cleanup': bg,
     }
 
 

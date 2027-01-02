@@ -3431,9 +3431,26 @@
             }
             saveExcludedHosts();
             if (removedSet.has(document.getElementById('filter-host').value)) document.getElementById('filter-host').value = 'ALL';
-            renderDeviceTable(); clearDashboardSnapshot();
+            if (lastDashboardData && Array.isArray(lastDashboardData.hosts)) {
+                lastDashboardData.hosts = lastDashboardData.hosts.filter(device => !removedSet.has(device.host));
+                if (Array.isArray(lastDashboardData.unassigned_hosts)) {
+                    lastDashboardData.unassigned_hosts = lastDashboardData.unassigned_hosts.filter(device => !removedSet.has(device.host));
+                }
+                lastDashboardData.known_hosts = lastDashboardData.hosts.length;
+                lastDashboardData.offline_hosts = lastDashboardData.hosts.filter(h => h.status === 'offline').length;
+                lastDashboardData.heartbeat_hosts = lastDashboardData.hosts.filter(h => h.heartbeat_last_seen != null).length;
+                lastDashboardData.recent_hosts = lastDashboardData.hosts.filter(h => Boolean(h.recent)).length;
+                DashboardCache.save(dashboardStorage(), lastDashboardData);
+                renderDashboard(lastDashboardData);
+            } else {
+                renderDeviceTable();
+            }
             updateHostNameButton(); fetchStats({ force: true, wake: true, replaceInFlight: true }); fetchFilters();
-            showToast(removedList.length > 1 ? `${removedList.length} Geräte samt Daten entfernt.` : 'Gerät und zugehörige Daten entfernt.', 'success');
+            const bgHint = event.detail.background_cleanup ? ' · historische Logs werden im Hintergrund bereinigt.' : '';
+            showToast(
+                (removedList.length > 1 ? `${removedList.length} Geräte entfernt` : 'Gerät entfernt') + bgHint || 'Gerät und zugehörige Daten entfernt.',
+                'success'
+            );
         });
         window.addEventListener('hashchange', showWorkflow);
 
