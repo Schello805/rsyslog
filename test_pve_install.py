@@ -82,6 +82,51 @@ class PveInstallTests(unittest.TestCase):
               json.dumps({'exited': 1, 'exitcode': 0, 'out-data': 'installed'})]):
             self.assertEqual(pve.vm_execute(201, 'test'), 'installed')
 
+    def test_docker_host_installer_merges_daemon_json_losslessly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            daemon_json = root / 'daemon.json'
+            daemon_json.write_text(json.dumps({
+                'live-restore': True,
+                'log-driver': 'json-file',
+                'log-opts': {'max-size': '10m', 'max-file': '3'},
+            }), encoding='utf-8')
+            script = Path('scripts/install-docker.sh').read_text(encoding='utf-8')
+            script = script.replace('[[ ${EUID:-$(id -u)} -ne 0 ]]', 'false')
+            isolated = root / 'install-docker.sh'
+            isolated.write_text(script, encoding='utf-8')
+
+            res = subprocess.run(
+                ['bash', str(isolated), '--server', '192.168.1.158', '--port', '5514', '--no-reload'],
+                env=dict(os.environ, DOCKER_CONFIG_DIR=str(root)),
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            updated = json.loads(daemon_json.read_text(encoding='utf-8'))
+            self.assertTrue(updated['live-restore'])
+            self.assertEqual(updated['log-driver'], 'syslog')
+            self.assertEqual(updated['log-opts']['syslog-address'], 'udp://192.168.1.158:5514')
+            self.assertEqual(updated['log-opts']['tag'], 'docker/{{.Name}}')
+            self.assertNotIn('max-size', updated['log-opts'])
+            self.assertTrue((root / 'daemon.json.bak').is_file())
+
+    def test_guide_page_exposes_three_direct_one_command_cards_without_dropdown_gate(self):
+        import asyncio
+        import httpx
+        import main
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+                res = await client.get('/guide')
+                self.assertEqual(res.status_code, 200)
+                html = res.text
+                self.assertNotIn('id="device-type"', html)
+                for card_id in ('code-single-client', 'code-docker-all', 'code-pve-all'):
+                    self.assertIn(card_id, html)
+
+        asyncio.run(check())
+
 
 if __name__ == '__main__':
     unittest.main()
